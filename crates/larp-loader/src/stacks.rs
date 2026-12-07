@@ -117,7 +117,9 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
-    eprintln!("larp: stacks of {} threads", ids.len());
+    let header = format!("larp: stacks of {} threads", ids.len());
+    eprintln!("{header}");
+    tracing::warn!("{header}");
     for id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
@@ -131,13 +133,17 @@ pub fn dump_stacks() {
             continue;
         }
         let (frames, (priority, base)) = frames_of(thread);
-        eprintln!(
+        let line = format!(
             "  thread {id} \"{}\" start {} priority {priority} (base {base})",
             name_of(thread),
             locate(start_of(thread))
         );
+        eprintln!("{line}");
+        tracing::warn!("{line}");
         for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
+            let frame = format!("    #{i:<2} {}", locate(pc as usize));
+            eprintln!("{frame}");
+            tracing::warn!("{frame}");
         }
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };

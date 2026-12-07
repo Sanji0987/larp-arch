@@ -840,7 +840,7 @@ fn pipeline_in<T>(
                         first
                     };
                     if first {
-                        tracing::debug!(
+                        tracing::warn!(
                             error = %e,
                             "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
                              build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
@@ -1060,7 +1060,7 @@ pub(crate) fn end() {
 
 /// The counts' line, said `at` a save of the list, the end, or the
 /// diagnostics report.
-fn say(at: &str) {
+pub(crate) fn say(at: &str) {
     let refused = {
         let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
         let n: u64 = refused.values().sum();
@@ -1078,7 +1078,7 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
-    tracing::debug!(
+    tracing::info!(
         at,
         loaded_with_blob = loaded,
         made_without = made,
