@@ -748,7 +748,7 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
         }
         ControlRow::VehicleAutoCenter => match idx {
             0 => larp_core::i18n::text("menu.choice.off").to_owned(),
-            1 => larp_core::i18n::text("controls.auto_1_5s").to_owned(),
+            1 => crate::vehicle::auto_center_auto_label(),
             _ => larp_core::i18n::text("menu.choice.on").to_owned(),
         },
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
@@ -1164,7 +1164,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             text("controls.vehicle_auto_center.label"),
             match mouse::vehicle_auto_center_mode() {
                 mouse::AutoCenterMode::Off => text("menu.choice.off").to_owned(),
-                mouse::AutoCenterMode::Auto => text("controls.auto_1_5s").to_owned(),
+                mouse::AutoCenterMode::Auto => crate::vehicle::auto_center_auto_label(),
                 mouse::AutoCenterMode::On => text("menu.choice.on").to_owned(),
             },
             if crate::vehicle::auto_center_hook_active() {
@@ -1172,7 +1172,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             } else {
                 "controls.tag.restart"
             },
-            text("controls.about.vehicle_auto_center"),
+            "Vehicle camera auto-center: on (stock), auto (free for a few seconds after the mouse moves it, then centers), or off (F8 cycles live when hooked).",
         ),
         ControlRow::KeyboardDriving => (
             text("controls.keyboard_driving.label"),

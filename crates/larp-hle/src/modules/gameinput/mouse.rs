@@ -205,18 +205,21 @@ const DEFAULT_SOFT_TRIGGER_SCALE: f32 = 0.45;
 pub enum AutoCenterMode {
     /// Stock title behavior: auto-center vehicle camera normally.
     On = 0,
-    /// Hold camera free for 1.5 s after mouse motion, then auto-center smoothly.
-    Auto = 1,
-    /// Never auto-center vehicle camera while in a vehicle. The default
-    /// ([`DEFAULT_AUTO_CENTER`]).
+    /// Hold camera free for a few seconds after mouse motion (3 by default,
+    /// `LARP_VEHICLE_AUTO_CENTER_DELAY_MS`), then auto-center smoothly. The
+    /// default ([`DEFAULT_AUTO_CENTER`]).
     #[default]
+    Auto = 1,
+    /// Never auto-center vehicle camera while in a vehicle.
     Off = 2,
 }
 
 /// The mode with nothing set (no `vehicle_auto_center` in `controls.ini`, no
-/// `LARP_VEHICLE_AUTO_CENTER`): the vehicle camera stays where the mouse left
-/// it. `F8` and the F10 menu still cycle `off / auto / on` while the title runs.
-pub(crate) const DEFAULT_AUTO_CENTER: AutoCenterMode = AutoCenterMode::Off;
+/// `LARP_VEHICLE_AUTO_CENTER`): the vehicle camera is the mouse's while it
+/// moves and for a few seconds after, then turns back behind the vehicle.
+/// The title's own mode (`on`) turns it back while the player still looks
+/// round. `F8` and the F10 menu cycle `off / auto / on` while the title runs.
+pub(crate) const DEFAULT_AUTO_CENTER: AutoCenterMode = AutoCenterMode::Auto;
 
 /// The mode the environment asks for (`LARP_VEHICLE_AUTO_CENTER`'s value),
 /// [`DEFAULT_AUTO_CENTER`] when it is unset or not a mode.
@@ -9373,26 +9376,21 @@ mod tests {
     }
 
     #[test]
-    fn the_vehicle_camera_is_left_free_unless_asked_otherwise() {
-        assert_eq!(DEFAULT_AUTO_CENTER, AutoCenterMode::Off);
-        assert_eq!(AutoCenterMode::default(), AutoCenterMode::Off);
-        // Unset, or not a mode: off.
-        assert_eq!(auto_center_from_env(None), AutoCenterMode::Off);
-        assert_eq!(auto_center_from_env(Some("")), AutoCenterMode::Off);
-        assert_eq!(auto_center_from_env(Some("sometimes")), AutoCenterMode::Off);
+    fn the_vehicle_camera_centers_after_a_hold_unless_asked_otherwise() {
+        assert_eq!(DEFAULT_AUTO_CENTER, AutoCenterMode::Auto);
+        assert_eq!(AutoCenterMode::default(), AutoCenterMode::Auto);
+        // Unset, or not a mode: auto.
+        assert_eq!(auto_center_from_env(None), AutoCenterMode::Auto);
+        assert_eq!(auto_center_from_env(Some("")), AutoCenterMode::Auto);
+        assert_eq!(auto_center_from_env(Some("sometimes")), AutoCenterMode::Auto);
         // Asked for, it is what was asked.
         assert_eq!(auto_center_from_env(Some("1")), AutoCenterMode::On);
         assert_eq!(auto_center_from_env(Some(" auto ")), AutoCenterMode::Auto);
         assert_eq!(auto_center_from_env(Some("0")), AutoCenterMode::Off);
-        // The file written for a new install, and a reset, say the same.
+        // The file written for a new install pins no mode, so the default (or
+        // the launcher's variable) decides, after a reset too.
         let text = default_controls_ini_text(true);
-        assert!(text.lines().any(|l| l.trim() == "vehicle_auto_center = 0"), "{text}");
-        let entries = parse_ini_text(&text);
-        assert_eq!(
-            entries.get("vehicle_auto_center").and_then(|v| AutoCenterMode::parse(v)),
-            Some(AutoCenterMode::Off)
-        );
-        assert!(!text.contains("vehicle_auto_center = 1"));
+        assert!(!text.lines().any(|l| l.trim_start().starts_with("vehicle_auto_center")), "{text}");
     }
 
     #[test]

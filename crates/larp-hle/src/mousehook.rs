@@ -13,8 +13,8 @@
 //! call, times the sensitivity and the title's own zoom scale (`[block +
 //! 0x30]`, `[block + 0x34]`), is added to the deltas `[block + 0x00]`
 //! (heading) and `[block + 0x04]` (pitch): no stick, no dead zone, no
-//! acceleration, and no smoothing unless `LARP_MOUSE_SMOOTH_MS` asks for it
-//! ([`MouseSmoother`]; off by default: exact 1:1). While the weapon / radio
+//! acceleration, and a light smoothing that loses no count ([`MouseSmoother`];
+//! 10 ms by default, `LARP_MOUSE_SMOOTH_MS=0` for exact 1:1). While the weapon / radio
 //! wheel is open the mouse picks a wheel slot on the right stick instead
 //! (`gameinput::mouse`). Nothing is hooked unless the hook's prologue matches
 //! that build's bytes.
@@ -61,6 +61,11 @@ const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 const LIVE_US: u64 = 100_000;
 /// The longest `LARP_MOUSE_SMOOTH_MS` taken.
 const MAX_MOUSE_SMOOTH_MS: f32 = 200.0;
+/// The smoothing with nothing asked: half the 20 ms of the stick path's
+/// filter (`gameinput::mouse`'s `smooth_mouse_stick`), which the mouse went
+/// through before it turned the camera only. Raw counts arrive in clumps
+/// under Wine; a little of that filter takes the steps out of a slow turn.
+const DEFAULT_MOUSE_SMOOTH_MS: f32 = 10.0;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -92,16 +97,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `LARP_MOUSE_SMOOTH_MS`: the smoother's time constant in milliseconds, 0 (off)
-/// when unset, unreadable or not positive, [`MAX_MOUSE_SMOOTH_MS`] at most.
+/// `LARP_MOUSE_SMOOTH_MS`: the smoother's time constant in milliseconds.
+/// [`DEFAULT_MOUSE_SMOOTH_MS`] when unset or not a number; 0 (off: exact 1:1)
+/// for `0` or less; [`MAX_MOUSE_SMOOTH_MS`] at most.
 fn parse_mouse_smooth_ms(raw: Option<&str>) -> f32 {
-    raw.and_then(|s| s.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map_or(0.0, |v| v.clamp(0.0, MAX_MOUSE_SMOOTH_MS))
+    match raw.and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite()) {
+        None => DEFAULT_MOUSE_SMOOTH_MS,
+        Some(v) => v.clamp(0.0, MAX_MOUSE_SMOOTH_MS),
+    }
 }
 
 /// The smoothing asked for (`LARP_MOUSE_SMOOTH_MS`, read once): 0.0 is exact
-/// 1:1 passthrough, the default.
+/// 1:1 passthrough.
 static MOUSE_SMOOTH_MS: LazyLock<f32> =
     LazyLock::new(|| parse_mouse_smooth_ms(std::env::var("LARP_MOUSE_SMOOTH_MS").ok().as_deref()));
 
@@ -337,7 +344,7 @@ fn take_motion_at(block: usize, now_us: u64, smooth_ms: f32) -> (f32, f32) {
     }
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    // Unsmoothed (the default) takes no second lock on the camera's thread.
+    // Unsmoothed (`LARP_MOUSE_SMOOTH_MS=0`) takes no second lock on the camera's thread.
     let (dx, dy) =
         if smooth_ms > 0.0 { lock(&SMOOTHER).step(dx, dy, now_us, smooth_ms) } else { (dx as f32, dy as f32) };
     *latch = (block, now_us, dx, dy);
@@ -643,7 +650,7 @@ mod tests {
 
     #[test]
     fn unsmoothed_motion_is_exact_and_smoothed_motion_loses_no_count() {
-        // 0.0 (the default) is passthrough: every count at once, nothing kept back.
+        // 0.0 is passthrough: every count at once, nothing kept back.
         let mut exact = MouseSmoother::default();
         assert_eq!(exact.step(17, -9, 1_000, 0.0), (17.0, -9.0));
         assert_eq!(exact.step(0, 0, 9_000, 0.0), (0.0, 0.0));
@@ -673,15 +680,42 @@ mod tests {
     }
 
     #[test]
-    fn the_smoothing_time_is_off_by_default_and_bounded() {
-        assert_eq!(parse_mouse_smooth_ms(None), 0.0);
-        assert_eq!(parse_mouse_smooth_ms(Some("")), 0.0);
-        assert_eq!(parse_mouse_smooth_ms(Some("lots")), 0.0);
+    fn the_smoothing_time_is_half_the_stick_filters_by_default_and_bounded() {
+        // Unset or unreadable: the default, half of the stick filter's 20 ms.
+        assert_eq!(DEFAULT_MOUSE_SMOOTH_MS, 10.0);
+        assert_eq!(parse_mouse_smooth_ms(None), 10.0);
+        assert_eq!(parse_mouse_smooth_ms(Some("")), 10.0);
+        assert_eq!(parse_mouse_smooth_ms(Some("lots")), 10.0);
+        assert_eq!(parse_mouse_smooth_ms(Some("NaN")), 10.0);
+        // 0 (or less) is exact 1:1.
         assert_eq!(parse_mouse_smooth_ms(Some("0")), 0.0);
         assert_eq!(parse_mouse_smooth_ms(Some("-5")), 0.0);
-        assert_eq!(parse_mouse_smooth_ms(Some("NaN")), 0.0);
+        // Asked for, it is what was asked, to the bound.
         assert_eq!(parse_mouse_smooth_ms(Some(" 12.5 ")), 12.5);
+        assert_eq!(parse_mouse_smooth_ms(Some("20")), 20.0);
         assert_eq!(parse_mouse_smooth_ms(Some("999")), MAX_MOUSE_SMOOTH_MS);
+    }
+
+    #[test]
+    fn the_default_smoothing_is_light_and_gives_every_count() {
+        // A clump of 60 counts, then rest, at 60 camera updates a second.
+        let mut s = MouseSmoother::default();
+        let (mut now, mut sum, mut steps) = (1_000_000u64, 0.0f32, Vec::new());
+        for i in 0..60 {
+            let (x, _) = s.step(if i == 0 { 60 } else { 0 }, 0, now, DEFAULT_MOUSE_SMOOTH_MS);
+            steps.push(x);
+            sum += x;
+            now += 16_667;
+        }
+        // Most of it at once, the rest over the next updates; within 100 ms all but a count is out.
+        assert!(steps[0] > 60.0 * 0.75 && steps[0] < 60.0, "{}", steps[0]);
+        assert!(steps[1] > 0.0 && steps[1] < steps[0]);
+        assert!(steps[..6].iter().sum::<f32>() > 59.0);
+        assert!((sum - 60.0).abs() < 0.001, "{sum}");
+        // Half as strong as the stick filter's 20 ms: less is kept back each update.
+        let mut full = MouseSmoother::default();
+        let (first_at_20, _) = full.step(60, 0, 1_000_000, 20.0);
+        assert!(steps[0] > first_at_20);
     }
 
     #[test]
