@@ -10,7 +10,13 @@
 //! - In gamepad-only mode, hide the OS cursor only over the client area while
 //!   the game window is foreground; keep title-bar and resize cursors visible
 //! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
-//!   Raw Input look does not stall at the window edges (#1063)
+//!   Raw Input look does not stall at the window edges (#1063). Under Wine it is
+//!   held in the client area instead and never warped (`capture_clip`): a 1×1
+//!   clip with `SetCursorPos` is not kept by Wayland compositors
+//! - With the direct camera (`LARP_MOUSE_CAMERA=direct`) the mouse reaches a stick
+//!   only where it is meant to (`mouse_route`): the weapon / radio wheel, which it
+//!   points at as a cursor (`RadialWheel`), `right_stick_mouse` (Alt), a stick drag,
+//!   and flying. In play it turns the camera and nothing else
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
 //!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
@@ -198,12 +204,24 @@ const DEFAULT_SOFT_TRIGGER_SCALE: f32 = 0.45;
 #[repr(u8)]
 pub enum AutoCenterMode {
     /// Stock title behavior: auto-center vehicle camera normally.
-    #[default]
     On = 0,
     /// Hold camera free for 1.5 s after mouse motion, then auto-center smoothly.
     Auto = 1,
-    /// Never auto-center vehicle camera while in a vehicle.
+    /// Never auto-center vehicle camera while in a vehicle. The default
+    /// ([`DEFAULT_AUTO_CENTER`]).
+    #[default]
     Off = 2,
+}
+
+/// The mode with nothing set (no `vehicle_auto_center` in `controls.ini`, no
+/// `LARP_VEHICLE_AUTO_CENTER`): the vehicle camera stays where the mouse left
+/// it. `F8` and the F10 menu still cycle `off / auto / on` while the title runs.
+pub(crate) const DEFAULT_AUTO_CENTER: AutoCenterMode = AutoCenterMode::Off;
+
+/// The mode the environment asks for (`LARP_VEHICLE_AUTO_CENTER`'s value),
+/// [`DEFAULT_AUTO_CENTER`] when it is unset or not a mode.
+fn auto_center_from_env(value: Option<&str>) -> AutoCenterMode {
+    value.and_then(AutoCenterMode::parse).unwrap_or(DEFAULT_AUTO_CENTER)
 }
 
 impl AutoCenterMode {
@@ -241,7 +259,7 @@ impl AutoCenterMode {
     }
 }
 
-static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
+static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(DEFAULT_AUTO_CENTER as u8);
 /// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// `smooth_steering` / `LARP_SMOOTH_STEERING` (off by default): progressive
@@ -2602,11 +2620,12 @@ pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
 }
 
 fn default_vehicle_auto_center() -> AutoCenterMode {
-    std::env::var("LARP_VEHICLE_AUTO_CENTER")
-        .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
-        .ok()
-        .and_then(|v| AutoCenterMode::parse(&v))
-        .unwrap_or(AutoCenterMode::On)
+    auto_center_from_env(
+        std::env::var("LARP_VEHICLE_AUTO_CENTER")
+            .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
+            .ok()
+            .as_deref(),
+    )
 }
 
 fn default_controls_ini_text(keyboard_driving: bool) -> String {
@@ -2761,7 +2780,7 @@ pub(super) fn discard_motion() {
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
     crate::mousehook::clear_motion();
-    clear_radial_wheel();
+    *RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner()) = RadialWheel::default();
     reset_look_filter();
 }
 
@@ -3182,19 +3201,71 @@ fn clear_raw_input_hwnd(hwnd: usize) -> bool {
     }
 }
 
-/// Pins the OS cursor to a 1×1 clip at the client centre while captured.
-/// Full-client `ClipCursor` lets the pointer ride the edges and stalls relative
-/// Raw Input deltas; centre-lock matches Darner/FPS relative-mouse behaviour (#1063).
+/// The screen rectangle `(left, top, right, bottom)` the cursor is held in
+/// while captured under Wine: the client area from `tl` to `br`, a pixel in
+/// from each edge where there is room, so the pointer never rests on the
+/// window's border (where a compositor hands it to the frame or a neighbour).
+fn capture_clip(tl: (i32, i32), br: (i32, i32)) -> (i32, i32, i32, i32) {
+    if br.0 - tl.0 > 4 && br.1 - tl.1 > 4 {
+        (tl.0 + 1, tl.1 + 1, br.0 - 1, br.1 - 1)
+    } else {
+        (tl.0, tl.1, br.0, br.1)
+    }
+}
+
+/// Holds the OS cursor while captured.
+///
+/// On Windows: pinned to a 1×1 clip at the client centre. Full-client
+/// `ClipCursor` lets the pointer ride the edges and stalls relative Raw Input
+/// deltas; centre-lock matches Darner/FPS relative-mouse behaviour (#1063).
+///
+/// Under Wine: clipped to the client area ([`capture_clip`]) and not moved.
+/// Wine turns a clip into the compositor's pointer confinement and takes
+/// relative motion from it; a 1×1 rectangle with a `SetCursorPos` warp (#1084)
+/// is not held by Wayland compositors (KWin drops the confinement, the pointer
+/// leaves the window and the camera stops at the screen's edge), and each
+/// warp can come back as motion.
 #[cfg(windows)]
 fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, SetCursorPos};
-    let Some(clip) = centre_clip(hwnd) else {
+    let Some(clip) = capture_rect(hwnd) else {
         return;
     };
     // SAFETY: plain calls with a local rectangle.
     unsafe {
-        let _ = SetCursorPos(clip.left, clip.top);
+        if !crate::on_wine() {
+            let _ = SetCursorPos(clip.left, clip.top);
+        }
         ClipCursor(&clip);
+    }
+}
+
+/// The rectangle a captured cursor is held in: under Wine the client area a
+/// pixel in ([`capture_clip`]), elsewhere the 1×1 centre ([`centre_clip`]).
+/// `None` for an empty client rectangle (a minimized window). The clip and
+/// [`keep_clipped`]'s check both use it, so under Wine the check finds the
+/// clip it set and does not put it back every time.
+#[cfg(windows)]
+fn capture_rect(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<windows_sys::Win32::Foundation::RECT> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    if !crate::on_wine() {
+        return centre_clip(hwnd);
+    }
+    let mut rc = RECT::default();
+    // SAFETY: plain calls on the title's window with local out values.
+    unsafe {
+        if GetClientRect(hwnd, &mut rc) == 0 || rc.right <= rc.left || rc.bottom <= rc.top {
+            return None;
+        }
+        let mut tl = POINT { x: rc.left, y: rc.top };
+        let mut br = POINT { x: rc.right, y: rc.bottom };
+        if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 {
+            return None;
+        }
+        let (left, top, right, bottom) = capture_clip((tl.x, tl.y), (br.x, br.y));
+        Some(RECT { left, top, right, bottom })
     }
 }
 
@@ -3259,7 +3330,7 @@ fn keep_clipped(hwnd: windows_sys::Win32::Foundation::HWND, force: bool) {
         if GetForegroundWindow() != hwnd {
             return;
         }
-        let Some(want) = centre_clip(hwnd) else {
+        let Some(want) = capture_rect(hwnd) else {
             return;
         };
         let mut clip = RECT::default();
@@ -3300,7 +3371,8 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
             }
             tracing::debug!(
                 hwnd = format_args!("{hwnd:p}"),
-                "mouse: captured for camera look (centre-locked)"
+                on_wine = crate::on_wine(),
+                "mouse: captured for camera look (centre-locked; held in the client area under Wine)"
             );
         } else if prev_hwnd != target {
             os_clip_center(hwnd);
@@ -3948,6 +4020,127 @@ fn is_alt_system_chord(keys: &[KeyState]) -> bool {
     key_held(keys, 0x12) && (key_held(keys, 0x0D) || key_held(keys, 0x09) || key_held(keys, 0x73))
 }
 
+/// Stick units a mouse count moves the wheel's cursor (125 counts from the
+/// center to the rim).
+const WHEEL_SENS: f32 = 0.008;
+/// The cursor's distance from the center under which no slot is pointed at.
+const WHEEL_DEADZONE: f32 = 0.28;
+/// The least stick deflection sent for a pointed slot: the title picks a
+/// slot only from a stick pushed nearly all the way.
+const WHEEL_MIN_DEFLECTION: f32 = 0.90;
+
+/// The weapon / radio wheel under the mouse: a cursor inside the unit circle
+/// that the mouse moves and the right stick reports, instead of the mouse's
+/// speed as in [`smooth_mouse_stick`]. A slot stays picked while the mouse
+/// rests, a small move inside the dead zone picks none, and the cursor starts
+/// at the center each time the wheel opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct RadialWheel {
+    open: bool,
+    cx: f32,
+    cy: f32,
+}
+
+static RADIAL_WHEEL: Mutex<RadialWheel> = Mutex::new(RadialWheel { open: false, cx: 0.0, cy: 0.0 });
+
+impl RadialWheel {
+    /// The right stick for this poll. `open`: the wheel is shown and the
+    /// mouse is its cursor; `dx`, `dy`: the mouse's counts since the last
+    /// poll. Closed, the cursor is forgotten and the stick is centered. The
+    /// poll that finds the wheel newly open centers the cursor and takes no
+    /// motion: what the mouse did before the wheel was the camera's.
+    fn step(&mut self, open: bool, dx: f32, dy: f32, sens: f32) -> (f32, f32) {
+        if !open {
+            *self = Self::default();
+            return (0.0, 0.0);
+        }
+        if !self.open {
+            *self = Self { open: true, cx: 0.0, cy: 0.0 };
+            return (0.0, 0.0);
+        }
+        // The stick's up is positive, the mouse's is negative.
+        self.cx += dx * sens;
+        self.cy -= dy * sens;
+        let r = self.cx.hypot(self.cy);
+        if r > 1.0 {
+            self.cx /= r;
+            self.cy /= r;
+        }
+        let r = self.cx.hypot(self.cy);
+        if r < WHEEL_DEADZONE {
+            return (0.0, 0.0);
+        }
+        let out = r.clamp(WHEEL_MIN_DEFLECTION, 1.0);
+        (self.cx / r * out, self.cy / r * out)
+    }
+}
+
+/// What the mouse's motion does in a poll ([`mouse_route`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseRoute {
+    /// `right_stick_drag` places the right stick.
+    RightDrag,
+    /// `left_stick_drag` places the left stick; the right one rests.
+    LeftDrag,
+    /// `flight_mouse`: pitch and roll on the left stick.
+    Flight,
+    /// The weapon / radio wheel's cursor on the right stick ([`RadialWheel`]).
+    Wheel,
+    /// The mouse's speed on the right stick ([`smooth_mouse_stick`]).
+    Stick,
+    /// No stick: the motion is the direct camera's, or nobody's.
+    Nothing,
+}
+
+/// Where the mouse is asked for in a poll ([`mouse_route`]'s input).
+#[derive(Clone, Copy, Debug, Default)]
+struct MouseAsk {
+    /// The direct camera's hook is in (`LARP_MOUSE_CAMERA=direct`).
+    direct_active: bool,
+    /// The weapon / radio wheel is shown and the mouse is captured.
+    wheel_open: bool,
+    /// `right_stick_mouse` (Alt) is held.
+    rs_mouse_held: bool,
+    left_drag: bool,
+    right_drag: bool,
+    flight_mouse: bool,
+    /// The map is open with `LARP_MAP_MOUSE=wheel`: the mouse moves nothing there.
+    map_wheel_only: bool,
+}
+
+/// Which stick, if any, the mouse's motion goes to.
+///
+/// With the direct camera the mouse turns the view itself (`crate::mousehook`),
+/// so it reaches a stick only where it is asked to: a stick drag, flying, the
+/// wheel, or `right_stick_mouse`. Everywhere else it reaches none, whether or
+/// not the title asked for its camera lately. It used to fall back to the
+/// right stick whenever the title had not asked for 100 ms, so every long
+/// frame in the open world pushed the stick with the motion gathered during
+/// it, on top of the camera's own turn, and the view whipped round.
+///
+/// Without the direct camera the mouse is the right stick, as before.
+fn mouse_route(ask: MouseAsk) -> MouseRoute {
+    if ask.right_drag {
+        MouseRoute::RightDrag
+    } else if ask.left_drag {
+        MouseRoute::LeftDrag
+    } else if ask.flight_mouse {
+        MouseRoute::Flight
+    } else if ask.direct_active {
+        if ask.wheel_open {
+            MouseRoute::Wheel
+        } else if ask.rs_mouse_held {
+            MouseRoute::Stick
+        } else {
+            MouseRoute::Nothing
+        }
+    } else if ask.map_wheel_only {
+        MouseRoute::Nothing
+    } else {
+        MouseRoute::Stick
+    }
+}
+
 fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
     if matches!(vk, 0x09 | 0x0D | 0x12 | 0x73 | 0xA4 | 0xA5) && is_alt_system_chord(keys) {
         return false;
@@ -4566,115 +4759,6 @@ fn advance_drags(d: &mut DragSticks, left_held: bool, right_held: bool, dx: f32,
     )
 }
 
-/// Positional unit-disc mouse selector for the radial weapon / equipment / radio
-/// wheel (`hud_quick_select`, #3172). Unlike `smooth_mouse_stick` (velocity
-/// filtered with a 40 ms decay to center), this holds the pointer's position on
-/// the unit circle while the mouse rests and lets circular sweeps glide around
-/// all slots without fighting velocity tangents.
-const RADIAL_WHEEL_BASE_COUNTS: f32 = 140.0;
-const RADIAL_WHEEL_DEADZONE: f32 = 0.20;
-const RADIAL_WHEEL_STICK_MIN: f32 = 0.35;
-
-static RADIAL_WHEEL_ACTIVE: AtomicBool = AtomicBool::new(false);
-static RADIAL_WHEEL_GEN: AtomicU64 = AtomicU64::new(0);
-static RADIAL_WHEEL: Mutex<Option<(f32, f32)>> = Mutex::new(None);
-
-fn poll_radial_wheel(active: bool, clear_gen: u64, dx: f32, dy: f32) -> (Option<(f32, f32)>, bool) {
-    poll_radial_wheel_with_hook(active, clear_gen, dx, dy, || {})
-}
-
-fn poll_radial_wheel_with_hook(
-    active: bool,
-    clear_gen: u64,
-    dx: f32,
-    dy: f32,
-    before_lock: impl FnOnce(),
-) -> (Option<(f32, f32)>, bool) {
-    if !active && !RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire) {
-        return (None, false);
-    }
-    let range = if active {
-        radial_wheel_range(look_sensitivity())
-    } else {
-        RADIAL_WHEEL_BASE_COUNTS
-    };
-    before_lock();
-    let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
-    if active && RADIAL_WHEEL_GEN.load(Ordering::Acquire) != clear_gen {
-        // A concurrent `clear_radial_wheel()` ran after the caller snapshotted
-        // `active = true`; refuse to resurrect the selector from stale state.
-        return (None, false);
-    }
-    let (stick, just_closed) = advance_radial_wheel(&mut w, active, dx, dy, range);
-    RADIAL_WHEEL_ACTIVE.store(w.is_some(), Ordering::Release);
-    (stick, just_closed)
-}
-
-fn clear_radial_wheel() {
-    // Always acquire `RADIAL_WHEEL` before clearing and bump `RADIAL_WHEEL_GEN`
-    // while holding the lock: `discard_motion()` can run on `WndProc`
-    // concurrently with `poll_radial_wheel()` on the input polling thread, so
-    // both in-flight activations and polls carrying a pre-clear `active = true`
-    // snapshot are serialized and cannot resurrect `Some`/true after a clear.
-    let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
-    RADIAL_WHEEL_GEN.fetch_add(1, Ordering::AcqRel);
-    *w = None;
-    RADIAL_WHEEL_ACTIVE.store(false, Ordering::Release);
-}
-
-fn radial_wheel_range(sens: f32) -> f32 {
-    (RADIAL_WHEEL_BASE_COUNTS / sens.clamp(0.2, 5.0)).clamp(35.0, 500.0)
-}
-
-fn radial_wheel_output(pos: (f32, f32)) -> (f32, f32) {
-    let len = pos.0.hypot(pos.1);
-    if len < RADIAL_WHEEL_DEADZONE {
-        return (0.0, 0.0);
-    }
-    let frac = ((len - RADIAL_WHEEL_DEADZONE) / (1.0 - RADIAL_WHEEL_DEADZONE)).min(1.0);
-    let out = RADIAL_WHEEL_STICK_MIN + (1.0 - RADIAL_WHEEL_STICK_MIN) * frac;
-    (pos.0 / len * out, pos.1 / len * out)
-}
-
-fn radial_wheel_selector_active(
-    wheel_open: bool,
-    captured: bool,
-    map_open: bool,
-    right_drag_held: bool,
-    left_drag_held: bool,
-    flight_mouse: bool,
-    rs_mouse_held: bool,
-) -> bool {
-    wheel_open
-        && captured
-        && !map_open
-        && !right_drag_held
-        && !left_drag_held
-        && !flight_mouse
-        && !rs_mouse_held
-}
-
-/// Advances the radial wheel selector: while `active`, starts at center `(0, 0)`
-/// and integrates raw mouse counts `(dx, -dy)` (never Y-inverted) onto the unit
-/// circle; when `active` becomes `false`, resets to `None` and reports whether
-/// the wheel just closed so callers can clear stale look motion.
-fn advance_radial_wheel(
-    slot: &mut Option<(f32, f32)>,
-    active: bool,
-    dx: f32,
-    dy: f32,
-    range: f32,
-) -> (Option<(f32, f32)>, bool) {
-    if !active {
-        let was_active = slot.take().is_some();
-        return (None, was_active);
-    }
-    let cur = slot.unwrap_or((0.0, 0.0));
-    let pos = normalize_unit_circle(cur.0 + dx / range, cur.1 - dy / range);
-    *slot = Some(pos);
-    (Some(radial_wheel_output(pos)), false)
-}
-
 fn drag_range() -> f32 {
     match DRAG_RANGE_BITS.load(Ordering::Relaxed) {
         0 => DEFAULT_DRAG_RANGE,
@@ -4909,11 +4993,6 @@ fn is_armed_aiming(on_foot: bool, wheel_open: bool, unarmed: Option<bool>, left_
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
 
-    // Snapshot the clear generation before reading `CAPTURED` / `wheel_open`:
-    // `clear_radial_wheel()` bumps `RADIAL_WHEEL_GEN` after `CAPTURED` drops on
-    // capture loss / F10 transitions, so a stale `wheel_active = true` snapshot
-    // cannot resurrect the selector after a concurrent clear.
-    let wheel_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
     let map_open = crate::mapmouse::is_map_active();
@@ -5105,46 +5184,43 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
         advance_drags(&mut d, left_drag_held, right_drag_held, dx, dy, drag_range(), invert_y)
     };
-    let wheel_active = radial_wheel_selector_active(
-        wheel_open,
-        captured,
-        map_open,
-        right_drag_held,
-        left_drag_held,
-        flight_mouse,
+    // With the direct camera (LARP_MOUSE_CAMERA=direct) the mouse turns the camera itself
+    // (`mousehook`) and reaches a stick only where it is asked to (`mouse_route`).
+    let route = mouse_route(MouseAsk {
+        direct_active,
+        wheel_open: wheel_open && captured,
         rs_mouse_held,
-    );
-    let (wheel_stick, wheel_just_closed) = poll_radial_wheel(wheel_active, wheel_gen, dx, dy);
-    if wheel_just_closed {
+        left_drag: left_drag.is_some(),
+        right_drag: right_drag.is_some(),
+        flight_mouse,
+        map_wheel_only: crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed),
+    });
+    let on_wheel = route == MouseRoute::Wheel;
+    let (wheel_stick, was_on_wheel) = {
+        let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+        let was = w.open;
+        (w.step(on_wheel, dx, dy, WHEEL_SENS), was)
+    };
+    // The wheel's motion is the wheel's: none of it waits for the camera, at
+    // its opening, while it is shown, or at its closing (releasing Tab does
+    // not turn the view).
+    if on_wheel || was_on_wheel {
         crate::mousehook::clear_motion();
-        let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
-        f.vx = 0.0;
-        f.vy = 0.0;
-        f.last = None;
-        f.last_motion = None;
     }
-    // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
-    // itself (`mousehook`), not the stick; on the radial wheel a positional unit-disc
-    // selector holds the chosen slot without snapping back to center (#3172); in menus,
-    // the map, and while holding `right_stick_mouse` (Alt) for minigames it uses the stick.
-    let (mut rx, mut ry) = if let Some(r) = right_drag {
-        r
-    } else if left_drag.is_some() {
-        (0.0, 0.0)
-    } else if flight_mouse {
-        let (mx, my) = smooth_mouse_stick(dx, dy, sens, invert_y);
-        left_x = stronger(left_x, mx);
-        left_y = stronger(left_y, my);
-        (0.0, 0.0)
-    } else if let Some(w) = wheel_stick {
-        w
-    } else if !rs_mouse_held && crate::mousehook::camera_live() {
-        (0.0, 0.0)
-    } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
-        // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
-        (0.0, 0.0)
-    } else {
-        smooth_mouse_stick(dx, dy, sens, invert_y)
+    if !matches!(route, MouseRoute::Stick | MouseRoute::Flight) {
+        reset_look_filter();
+    }
+    let (mut rx, mut ry) = match route {
+        MouseRoute::RightDrag => right_drag.unwrap_or((0.0, 0.0)),
+        MouseRoute::LeftDrag | MouseRoute::Nothing => (0.0, 0.0),
+        MouseRoute::Flight => {
+            let (mx, my) = smooth_mouse_stick(dx, dy, sens, invert_y);
+            left_x = stronger(left_x, mx);
+            left_y = stronger(left_y, my);
+            (0.0, 0.0)
+        }
+        MouseRoute::Wheel => wheel_stick,
+        MouseRoute::Stick => smooth_mouse_stick(dx, dy, sens, invert_y),
     };
 
     // Keyboard fallback for right stick (I/J/K/L by default), normalized to a
@@ -9238,206 +9314,97 @@ mod tests {
     }
 
     #[test]
-    fn radial_wheel_holds_sector_when_mouse_rests_and_never_snaps_to_center() {
-        let mut slot = None;
-        let range = radial_wheel_range(1.0);
-
-        // Opening the wheel with no motion stays centered inside deadzone.
-        let (out, closed) = advance_radial_wheel(&mut slot, true, 0.0, 0.0, range);
-        assert_eq!(out, Some((0.0, 0.0)));
-        assert!(!closed);
-
-        // Micro-jitter inside RADIAL_WHEEL_DEADZONE stays centered.
-        let (out, _) = advance_radial_wheel(&mut slot, true, 10.0, -5.0, range);
-        assert_eq!(out, Some((0.0, 0.0)));
-
-        // Flicking up-right selects the NE sector (mouse up = -dy -> +ry).
-        let (out, _) = advance_radial_wheel(&mut slot, true, 120.0, -120.0, range);
-        let (rx, ry) = out.expect("active wheel stick");
-        assert!(rx > 0.5 && ry > 0.5, "expected NE sector, got ({rx}, {ry})");
-        let len = rx.hypot(ry);
-        assert!(len >= RADIAL_WHEEL_STICK_MIN && len <= 1.001, "len={len}");
-
-        // Resting the mouse across many polls keeps the exact sector (no 40 ms snap-back).
-        for _ in 0..50 {
-            let (held, closed) = advance_radial_wheel(&mut slot, true, 0.0, 0.0, range);
-            assert_eq!(held, Some((rx, ry)));
-            assert!(!closed);
-        }
-
-        // Closing the wheel resets cleanly and signals `just_closed` once.
-        let (out, closed) = advance_radial_wheel(&mut slot, false, 0.0, 0.0, range);
-        assert_eq!(out, None);
-        assert!(closed);
-        assert_eq!(slot, None);
-        let (out, closed) = advance_radial_wheel(&mut slot, false, 0.0, 0.0, range);
-        assert_eq!(out, None);
-        assert!(!closed);
-    }
-
-    #[test]
-    fn radial_wheel_circular_sweep_glides_through_all_four_quadrants() {
-        let mut slot = None;
-        let range = radial_wheel_range(1.0);
-
-        // Start at East (+x, 0)
-        let (out, _) = advance_radial_wheel(&mut slot, true, range, 0.0, range);
-        let (rx, ry) = out.unwrap();
-        assert!(rx > 0.95 && ry.abs() < 0.05, "East: ({rx}, {ry})");
-
-        // Sweep counter-clockwise: up -> North (0, +y)
-        let (out, _) = advance_radial_wheel(&mut slot, true, -range, -range, range);
-        let (rx, ry) = out.unwrap();
-        assert!(rx.abs() < 0.05 && ry > 0.95, "North: ({rx}, {ry})");
-
-        // Sweep to West (-x, 0)
-        let (out, _) = advance_radial_wheel(&mut slot, true, -range, range, range);
-        let (rx, ry) = out.unwrap();
-        assert!(rx < -0.95 && ry.abs() < 0.05, "West: ({rx}, {ry})");
-
-        // Sweep to South (0, -y)
-        let (out, _) = advance_radial_wheel(&mut slot, true, range, range, range);
-        let (rx, ry) = out.unwrap();
-        assert!(rx.abs() < 0.05 && ry < -0.95, "South: ({rx}, {ry})");
-    }
-
-    #[test]
-    fn radial_wheel_range_scales_inversely_with_sensitivity_and_clamps() {
-        assert!((radial_wheel_range(1.0) - RADIAL_WHEEL_BASE_COUNTS).abs() < 0.01);
-        assert!(radial_wheel_range(2.0) < radial_wheel_range(1.0));
-        assert!(radial_wheel_range(0.5) > radial_wheel_range(1.0));
-        assert!(radial_wheel_range(100.0) >= 35.0);
-        assert!(radial_wheel_range(0.01) <= 500.0);
-    }
-
-    #[test]
-    fn radial_wheel_selector_yields_to_flight_mouse_and_rs_mouse_override() {
-        assert!(radial_wheel_selector_active(true, true, false, false, false, false, false));
-        assert!(!radial_wheel_selector_active(true, true, false, false, false, true, false));
-        assert!(!radial_wheel_selector_active(true, true, false, false, false, false, true));
-        assert!(!radial_wheel_selector_active(false, true, false, false, false, false, false));
-        assert!(!radial_wheel_selector_active(true, false, false, false, false, false, false));
-        assert!(!radial_wheel_selector_active(true, true, true, false, false, false, false));
-    }
-
-    #[test]
-    fn radial_wheel_inactive_fast_path_skips_mutex_and_clears_once_on_close() {
-        let _test_guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_radial_wheel();
-        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
-
-        // Hold the mutex on this thread: if the inactive fast path attempted to
-        // lock `RADIAL_WHEEL`, this call would deadlock.
-        let clear_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
-        {
-            let _held = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(poll_radial_wheel(false, clear_gen, 12.0, -8.0), (None, false));
-        }
-
-        // Activating with a current generation acquires the mutex and sets the active flag.
-        let (stick, closed) = poll_radial_wheel(true, clear_gen, 100.0, 0.0);
-        assert!(stick.is_some());
-        assert!(!closed);
-        assert!(RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
-
-        // First inactive poll clears state once, reports `just_closed`, and resets the flag.
-        assert_eq!(poll_radial_wheel(false, clear_gen, 0.0, 0.0), (None, true));
-        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
-
-        // Subsequent inactive polls stay lock-free again.
-        {
-            let _held = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(poll_radial_wheel(false, clear_gen, 0.0, 0.0), (None, false));
-        }
-    }
-
-    #[test]
-    fn radial_wheel_concurrent_clear_prevents_stale_poll_resurrection() {
-        use std::sync::{Arc, Barrier};
-
-        let _test_guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_radial_wheel();
-        let stale_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
-
-        let paused_before_lock = Arc::new(Barrier::new(2));
-        let cleared = Arc::new(Barrier::new(2));
-        let paused_worker = Arc::clone(&paused_before_lock);
-        let cleared_worker = Arc::clone(&cleared);
-
-        let worker = std::thread::spawn(move || {
-            poll_radial_wheel_with_hook(true, stale_gen, 120.0, 0.0, || {
-                // Simulate `mnk_pad` having snapshotted `active = true` and `stale_gen`,
-                // then pausing before acquiring `RADIAL_WHEEL`.
-                paused_worker.wait();
-                cleared_worker.wait();
-            })
-        });
-
-        // Wait until the poller has passed the fast path and is paused before locking,
-        // then run a concurrent `clear_radial_wheel()` from another thread.
-        paused_before_lock.wait();
-        clear_radial_wheel();
-        cleared.wait();
-
-        let (stick, just_closed) = worker.join().expect("poller thread panicked");
-        assert_eq!((stick, just_closed), (None, false));
-        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
-        assert!(RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner()).is_none());
-
-        // A subsequent poll with the post-clear generation still activates normally.
-        let fresh_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
-        let (stick, closed) = poll_radial_wheel(true, fresh_gen, 120.0, 0.0);
-        assert!(stick.is_some());
-        assert!(!closed);
-        assert!(RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
-        clear_radial_wheel();
-    }
-
-    #[test]
-    #[ignore = "microbenchmark: run in --release with -- --ignored --nocapture"]
-    fn bench_radial_wheel_inactive_path() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        let _test_guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_radial_wheel();
-        const ITERS: u64 = 10_000_000;
-
-        let t0 = Instant::now();
-        let mut acc_before = 0usize;
-        for _ in 0..ITERS {
-            let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
-            let (stick, closed) = advance_radial_wheel(
-                &mut w,
-                black_box(false),
-                black_box(0.0),
-                black_box(0.0),
-                radial_wheel_range(look_sensitivity()),
-            );
-            acc_before += usize::from(stick.is_some()) + usize::from(closed);
-        }
-        let before_ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
-
-        let t1 = Instant::now();
-        let mut acc_after = 0usize;
-        for _ in 0..ITERS {
-            let clear_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
-            let (stick, closed) = poll_radial_wheel(
-                black_box(false),
-                black_box(clear_gen),
-                black_box(0.0),
-                black_box(0.0),
-            );
-            acc_after += usize::from(stick.is_some()) + usize::from(closed);
-        }
-        let after_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;
-
-        assert_eq!(acc_before, 0);
-        assert_eq!(acc_after, 0);
-        println!(
-            "radial_wheel inactive path ({ITERS} iters): before={before_ns:.2} ns/poll (mutex+sensitivity), after={after_ns:.2} ns/poll (atomic fast path), speedup={:.1}x",
-            before_ns / after_ns.max(0.001)
+    fn with_the_direct_camera_the_mouse_reaches_a_stick_only_where_asked() {
+        let direct = MouseAsk { direct_active: true, ..Default::default() };
+        // Play: the motion is the camera's and no stick's, whether or not the
+        // title asked for its camera lately (a long frame is still play).
+        assert_eq!(mouse_route(direct), MouseRoute::Nothing);
+        assert_eq!(mouse_route(MouseAsk { map_wheel_only: true, ..direct }), MouseRoute::Nothing);
+        // The four places it is asked to a stick.
+        assert_eq!(mouse_route(MouseAsk { wheel_open: true, ..direct }), MouseRoute::Wheel);
+        assert_eq!(mouse_route(MouseAsk { rs_mouse_held: true, ..direct }), MouseRoute::Stick);
+        assert_eq!(mouse_route(MouseAsk { left_drag: true, ..direct }), MouseRoute::LeftDrag);
+        assert_eq!(mouse_route(MouseAsk { right_drag: true, ..direct }), MouseRoute::RightDrag);
+        assert_eq!(mouse_route(MouseAsk { flight_mouse: true, ..direct }), MouseRoute::Flight);
+        // A drag or flying comes first, then the wheel, then Alt.
+        assert_eq!(
+            mouse_route(MouseAsk { right_drag: true, left_drag: true, wheel_open: true, ..direct }),
+            MouseRoute::RightDrag
         );
+        assert_eq!(mouse_route(MouseAsk { wheel_open: true, rs_mouse_held: true, ..direct }), MouseRoute::Wheel);
+
+        // Without the direct camera the mouse is the right stick, as before.
+        let stick = MouseAsk::default();
+        assert_eq!(mouse_route(stick), MouseRoute::Stick);
+        assert_eq!(mouse_route(MouseAsk { map_wheel_only: true, ..stick }), MouseRoute::Nothing);
+        assert_eq!(mouse_route(MouseAsk { flight_mouse: true, ..stick }), MouseRoute::Flight);
+        assert_eq!(mouse_route(MouseAsk { right_drag: true, ..stick }), MouseRoute::RightDrag);
+    }
+
+    #[test]
+    fn the_radial_wheel_is_a_cursor_with_a_dead_zone_and_a_full_push() {
+        let mut w = RadialWheel::default();
+        // Closed: nothing, whatever the mouse does.
+        assert_eq!(w.step(false, 300.0, -300.0, WHEEL_SENS), (0.0, 0.0));
+        // The poll that finds it open centers the cursor and takes no motion.
+        assert_eq!(w.step(true, 500.0, 500.0, WHEEL_SENS), (0.0, 0.0));
+        assert_eq!((w.cx, w.cy), (0.0, 0.0));
+        // Inside the dead zone (0.24 of the radius here) no slot is pointed at.
+        assert_eq!(w.step(true, 30.0, 0.0, WHEEL_SENS), (0.0, 0.0));
+        // Past it the stick is pushed 0.90 at least, in the cursor's direction.
+        let (x, y) = w.step(true, 10.0, 0.0, WHEEL_SENS);
+        assert!((x - WHEEL_MIN_DEFLECTION).abs() < 1e-6 && y == 0.0, "{x} {y}");
+        // The slot stays pointed at while the mouse rests.
+        assert_eq!(w.step(true, 0.0, 0.0, WHEEL_SENS), (x, y));
+        // The mouse's up is the stick's up, and the cursor stays in the unit circle.
+        let (x, y) = w.step(true, -40.0, -4000.0, WHEEL_SENS);
+        assert!(y > 0.99 && x.abs() < 0.01, "{x} {y}");
+        assert!((w.cx.hypot(w.cy) - 1.0).abs() < 1e-5);
+        // From the rim, a short pull back the other way already turns the choice.
+        let (_, y) = w.step(true, 0.0, 250.0, WHEEL_SENS);
+        assert!(y < -0.89, "{y}");
+
+        // Closing forgets the cursor: the stick is centered at once, and the
+        // next opening starts at the center, not where the last one ended.
+        assert_eq!(w.step(false, 80.0, 80.0, WHEEL_SENS), (0.0, 0.0));
+        assert_eq!(w, RadialWheel::default());
+        assert_eq!(w.step(true, 0.0, 0.0, WHEEL_SENS), (0.0, 0.0));
+        assert_eq!(w.step(true, 1.0, 0.0, WHEEL_SENS), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_vehicle_camera_is_left_free_unless_asked_otherwise() {
+        assert_eq!(DEFAULT_AUTO_CENTER, AutoCenterMode::Off);
+        assert_eq!(AutoCenterMode::default(), AutoCenterMode::Off);
+        // Unset, or not a mode: off.
+        assert_eq!(auto_center_from_env(None), AutoCenterMode::Off);
+        assert_eq!(auto_center_from_env(Some("")), AutoCenterMode::Off);
+        assert_eq!(auto_center_from_env(Some("sometimes")), AutoCenterMode::Off);
+        // Asked for, it is what was asked.
+        assert_eq!(auto_center_from_env(Some("1")), AutoCenterMode::On);
+        assert_eq!(auto_center_from_env(Some(" auto ")), AutoCenterMode::Auto);
+        assert_eq!(auto_center_from_env(Some("0")), AutoCenterMode::Off);
+        // The file written for a new install, and a reset, say the same.
+        let text = default_controls_ini_text(true);
+        assert!(text.lines().any(|l| l.trim() == "vehicle_auto_center = 0"), "{text}");
+        let entries = parse_ini_text(&text);
+        assert_eq!(
+            entries.get("vehicle_auto_center").and_then(|v| AutoCenterMode::parse(v)),
+            Some(AutoCenterMode::Off)
+        );
+        assert!(!text.contains("vehicle_auto_center = 1"));
+    }
+
+    #[test]
+    fn the_capture_clip_under_wine_is_the_client_area_a_pixel_in() {
+        // A window's client area on the screen: a pixel in from every edge.
+        assert_eq!(capture_clip((100, 50), (2660, 1490)), (101, 51, 2659, 1489));
+        // It is an area, not a point: nothing to warp the pointer back into.
+        let (l, t, r, b) = capture_clip((0, 0), (2560, 1440));
+        assert!(r - l > 1 && b - t > 1);
+        // Too small to take a pixel off each side: as it is.
+        assert_eq!(capture_clip((10, 10), (14, 300)), (10, 10, 14, 300));
+        assert_eq!(capture_clip((10, 10), (300, 13)), (10, 10, 300, 13));
     }
 
     /// The menu gate where `mnk_pad` applies it: at the wheel Classic PC's right

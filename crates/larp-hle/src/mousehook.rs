@@ -13,14 +13,23 @@
 //! call, times the sensitivity and the title's own zoom scale (`[block +
 //! 0x30]`, `[block + 0x34]`), is added to the deltas `[block + 0x00]`
 //! (heading) and `[block + 0x04]` (pitch): no stick, no dead zone, no
-//! smoothing, no acceleration. While the weapon / radio wheel is open, or
-//! the title has not asked for the camera lately (menus, the map), the mouse
-//! goes to the right stick as before. Nothing is hooked unless the hook's
-//! prologue matches that build's bytes.
+//! acceleration, and no smoothing unless `LARP_MOUSE_SMOOTH_MS` asks for it
+//! ([`MouseSmoother`]; off by default: exact 1:1). While the weapon / radio
+//! wheel is open the mouse picks a wheel slot on the right stick instead
+//! (`gameinput::mouse`). Nothing is hooked unless the hook's prologue matches
+//! that build's bytes.
+//!
+//! Motion waits for the camera however long the title takes to ask for it:
+//! a long frame (a pipeline being made, a streaming hitch) hands over all of
+//! it at the next call instead of losing it. It is dropped only where the
+//! view must not move afterwards: the mouse let go, the wheel opened or
+//! closed, the mouse put on a stick (`right_stick_mouse`, a drag, flying),
+//! and while the title is paused or in a menu and no longer asks for the
+//! camera ([`refresh_hud_state_cache`]).
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
@@ -47,8 +56,11 @@ const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
-/// The camera counts as live while the title asked for it this recently.
+/// The camera counts as live while the title asked for it this recently
+/// ([`camera_live`]). Not a bound on the motion handed over: see [`take_motion_at`].
 const LIVE_US: u64 = 100_000;
+/// The longest `LARP_MOUSE_SMOOTH_MS` taken.
+const MAX_MOUSE_SMOOTH_MS: f32 = 200.0;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -71,8 +83,73 @@ static CAM_DY: AtomicI32 = AtomicI32::new(0);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+static BLEND_LATCH: Mutex<(usize, u64, f32, f32)> = Mutex::new((0, 0, 0.0, 0.0));
+/// What [`MouseSmoother`] still owes the camera (`LARP_MOUSE_SMOOTH_MS` > 0 only).
+static SMOOTHER: Mutex<MouseSmoother> = Mutex::new(MouseSmoother { rem_x: 0.0, rem_y: 0.0, last_us: 0 });
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LARP_MOUSE_SMOOTH_MS`: the smoother's time constant in milliseconds, 0 (off)
+/// when unset, unreadable or not positive, [`MAX_MOUSE_SMOOTH_MS`] at most.
+fn parse_mouse_smooth_ms(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.clamp(0.0, MAX_MOUSE_SMOOTH_MS))
+}
+
+/// The smoothing asked for (`LARP_MOUSE_SMOOTH_MS`, read once): 0.0 is exact
+/// 1:1 passthrough, the default.
+static MOUSE_SMOOTH_MS: LazyLock<f32> =
+    LazyLock::new(|| parse_mouse_smooth_ms(std::env::var("LARP_MOUSE_SMOOTH_MS").ok().as_deref()));
+
+/// Residual-preserving 1:1 exponential mouse smoother: spreads uneven bursts
+/// of counts (Wine delivers `WM_INPUT` in clumps) over the next camera calls
+/// without losing any of them, so the total rotation is exactly the mouse's.
+/// With a time constant of 0 it hands every count over at once.
+#[derive(Clone, Copy, Debug, Default)]
+struct MouseSmoother {
+    rem_x: f32,
+    rem_y: f32,
+    last_us: u64,
+}
+
+impl MouseSmoother {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn step(&mut self, dx: i32, dy: i32, now_us: u64, tau_ms: f32) -> (f32, f32) {
+        if !tau_ms.is_finite() || tau_ms <= 0.0 {
+            return (dx as f32, dy as f32);
+        }
+        self.rem_x += dx as f32;
+        self.rem_y += dy as f32;
+        let dt_ms = if self.last_us == 0 || now_us.saturating_sub(self.last_us) > 250_000 {
+            16.667
+        } else {
+            (now_us.saturating_sub(self.last_us) as f32 / 1000.0).clamp(1.0, 100.0)
+        };
+        self.last_us = now_us;
+        let alpha = 1.0 - (-dt_ms / tau_ms).exp();
+        let mut out_x = self.rem_x * alpha;
+        let mut out_y = self.rem_y * alpha;
+        self.rem_x -= out_x;
+        self.rem_y -= out_y;
+        // Once the mouse rests, the small tail goes out whole: every count is given.
+        if dx == 0 && self.rem_x.abs() < 0.01 {
+            out_x += self.rem_x;
+            self.rem_x = 0.0;
+        }
+        if dy == 0 && self.rem_y.abs() < 0.01 {
+            out_y += self.rem_y;
+            self.rem_y = 0.0;
+        }
+        (out_x, out_y)
+    }
+}
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
@@ -155,12 +232,23 @@ impl HudMenuState {
 }
 
 /// Refreshes the cached HUD state `(radial_wheel, hud_menu)` from the 8 ms input poll thread.
+///
+/// The same read says whether the title is paused or in a menu (`Open`, or `Unknown`, which
+/// fails closed). Motion gathered there while the title does not ask for the camera is
+/// dropped, so the view does not jump when play goes on. A title that still asks (a state it
+/// calls a pause while the player aims) keeps its motion: only the two together drop it, and a
+/// long frame in play is neither.
 pub fn refresh_hud_state_cache() -> (bool, HudMenuState) {
     let (wheel, hud_menu) = query_hud_state();
+    let now = now_us();
     RADIAL_WHEEL_CACHED.store(wheel, Ordering::Relaxed);
-    RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
+    RADIAL_WHEEL_CACHED_US.store(now, Ordering::Release);
     static LAST_HUD_MENU: AtomicU8 = AtomicU8::new(u8::MAX);
     note_hud_menu(&LAST_HUD_MENU, hud_menu);
+    let paused = hud_menu.blocks_vehicle_overrides();
+    if drops_paused_motion(paused, LAST_LOOK_US.load(Ordering::Relaxed), now) {
+        clear_motion();
+    }
     (wheel, hud_menu)
 }
 
@@ -177,6 +265,13 @@ fn note_hud_menu(last: &AtomicU8, state: HudMenuState) -> bool {
         );
     }
     changed
+}
+
+/// Whether motion waiting for the camera is dropped at a poll: the title is
+/// paused or in a menu, and it last asked for the camera at `last_look_us`
+/// (0: never), [`LIVE_US`] or more before `now_us`.
+fn drops_paused_motion(paused: bool, last_look_us: u64, now_us: u64) -> bool {
+    paused && (last_look_us == 0 || now_us.saturating_sub(last_look_us) >= LIVE_US)
 }
 
 fn cached_radial_wheel_active() -> bool {
@@ -196,10 +291,15 @@ pub fn add_motion(dx: i32, dy: i32) {
     }
 }
 
-/// Drops motion not yet given to the camera (the mouse was let go).
+/// Drops motion not yet given to the camera (the mouse was let go, the wheel
+/// opened or closed, the mouse went to a stick, the title paused and stopped
+/// asking), with what the smoother still owed.
 pub fn clear_motion() {
     CAM_DX.store(0, Ordering::Relaxed);
     CAM_DY.store(0, Ordering::Relaxed);
+    if *MOUSE_SMOOTH_MS > 0.0 {
+        lock(&SMOOTHER).reset();
+    }
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -214,20 +314,33 @@ pub fn camera_live() -> bool {
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
-/// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
+/// asks within [`BLEND_US`].
+fn take_motion(block: usize) -> (f32, f32) {
     let now = now_us();
-    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    LAST_LOOK_US.store(now, Ordering::Relaxed);
+    take_motion_at(block, now, *MOUSE_SMOOTH_MS)
+}
+
+/// [`take_motion`] at `now_us`, smoothed over `smooth_ms` (0.0: exact 1:1).
+///
+/// However long ago the camera last asked, all the motion since is handed
+/// over: a frame of 100 ms or more (a pipeline being made, a streaming hitch)
+/// used to lose what the mouse did during it, and the view fell behind the
+/// hand. What must not reach the camera is dropped where it arises instead
+/// ([`clear_motion`]: the mouse let go, the wheel, a stick, a pause the
+/// title no longer asks for the camera in).
+fn take_motion_at(block: usize, now_us: u64, smooth_ms: f32) -> (f32, f32) {
+    let mut latch = lock(&BLEND_LATCH);
     let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
+    if block != last_block && last_block != 0 && now_us.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
     }
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
-    *latch = (block, now, dx, dy);
+    // Unsmoothed (the default) takes no second lock on the camera's thread.
+    let (dx, dy) =
+        if smooth_ms > 0.0 { lock(&SMOOTHER).step(dx, dy, now_us, smooth_ms) } else { (dx as f32, dy as f32) };
+    *latch = (block, now_us, dx, dy);
     (dx, dy)
 }
 
@@ -263,7 +376,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
     let (dx, dy) = take_motion(block as usize);
-    if dx == 0 && dy == 0 {
+    if dx == 0.0 && dy == 0.0 {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -279,8 +392,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dh = -dx * sens * sx;
+            let dp = if invert_y { dy } else { -dy } * sens * sy;
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
@@ -467,12 +580,129 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
 
-    use super::{
-        BASE, HudMenuState, IMAGE_BASE, active, camera_live, hud_query_base, note_hud_menu,
-        parse_direct_camera, resolve_hud_state,
-    };
+    use super::*;
 
     static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The hand-out's statics are the process's: the tests that use them run one at a time.
+    static MOTION: Mutex<()> = Mutex::new(());
+
+    fn give(dx: i32, dy: i32) {
+        CAM_DX.fetch_add(dx, Ordering::Relaxed);
+        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+    }
+
+    fn start_over() {
+        CAM_DX.store(0, Ordering::Relaxed);
+        CAM_DY.store(0, Ordering::Relaxed);
+        *lock(&BLEND_LATCH) = (0, 0, 0.0, 0.0);
+        lock(&SMOOTHER).reset();
+    }
+
+    #[test]
+    fn motion_gathered_over_a_long_frame_is_handed_over_whole() {
+        let _one = lock(&MOTION);
+        start_over();
+        give(3, -2);
+        assert_eq!(take_motion_at(0x1000, 1_000_000, 0.0), (3.0, -2.0));
+        // A hitch of half a second, far past the old 100 ms: nothing is lost.
+        give(40, 25);
+        give(10, 5);
+        assert_eq!(take_motion_at(0x1000, 1_500_000, 0.0), (50.0, 30.0));
+        // The very first call ever hands over what waits as well.
+        start_over();
+        give(7, 7);
+        assert_eq!(take_motion_at(0x1000, 5_000_000, 0.0), (7.0, 7.0));
+        // And what was handed over is gone.
+        assert_eq!(take_motion_at(0x1000, 5_016_000, 0.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_second_camera_within_the_blend_window_gets_the_same_motion() {
+        let _one = lock(&MOTION);
+        start_over();
+        give(12, -4);
+        assert_eq!(take_motion_at(0x1000, 2_000_000, 0.0), (12.0, -4.0));
+        // Another block inside 1,500 us: the same, and new motion waits.
+        give(100, 100);
+        assert_eq!(take_motion_at(0x2000, 2_000_900, 0.0), (12.0, -4.0));
+        // Past the window the other block takes what waits.
+        assert_eq!(take_motion_at(0x2000, 2_002_000, 0.0), (100.0, 100.0));
+        start_over();
+    }
+
+    #[test]
+    fn cleared_motion_does_not_reach_the_camera() {
+        let _one = lock(&MOTION);
+        start_over();
+        give(500, 500);
+        clear_motion();
+        assert_eq!(take_motion_at(0x1000, 3_000_000, 0.0), (0.0, 0.0));
+        start_over();
+    }
+
+    #[test]
+    fn unsmoothed_motion_is_exact_and_smoothed_motion_loses_no_count() {
+        // 0.0 (the default) is passthrough: every count at once, nothing kept back.
+        let mut exact = MouseSmoother::default();
+        assert_eq!(exact.step(17, -9, 1_000, 0.0), (17.0, -9.0));
+        assert_eq!(exact.step(0, 0, 9_000, 0.0), (0.0, 0.0));
+        assert_eq!((exact.rem_x, exact.rem_y), (0.0, 0.0));
+        assert_eq!(exact.step(-3, 4, 17_000, f32::NAN), (-3.0, 4.0));
+
+        // A clump of 80 counts in one call, then rest: spread over the calls
+        // that follow, and the sum is the clump's.
+        let mut s = MouseSmoother::default();
+        let (mut now, mut sum_x, mut sum_y, mut largest) = (1_000_000u64, 0.0f32, 0.0f32, 0.0f32);
+        for i in 0..400 {
+            let (dx, dy) = if i == 0 { (80, -40) } else { (0, 0) };
+            let (x, y) = s.step(dx, dy, now, 20.0);
+            largest = largest.max(x.abs());
+            sum_x += x;
+            sum_y += y;
+            now += 8_000;
+        }
+        assert!(largest < 80.0 * 0.6, "the clump is spread, the largest step was {largest}");
+        assert!((sum_x - 80.0).abs() < 0.001, "{sum_x}");
+        assert!((sum_y + 40.0).abs() < 0.001, "{sum_y}");
+        assert_eq!((s.rem_x, s.rem_y), (0.0, 0.0));
+
+        s.step(50, 50, now, 20.0);
+        s.reset();
+        assert_eq!(s.step(0, 0, now + 8_000, 20.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_smoothing_time_is_off_by_default_and_bounded() {
+        assert_eq!(parse_mouse_smooth_ms(None), 0.0);
+        assert_eq!(parse_mouse_smooth_ms(Some("")), 0.0);
+        assert_eq!(parse_mouse_smooth_ms(Some("lots")), 0.0);
+        assert_eq!(parse_mouse_smooth_ms(Some("0")), 0.0);
+        assert_eq!(parse_mouse_smooth_ms(Some("-5")), 0.0);
+        assert_eq!(parse_mouse_smooth_ms(Some("NaN")), 0.0);
+        assert_eq!(parse_mouse_smooth_ms(Some(" 12.5 ")), 12.5);
+        assert_eq!(parse_mouse_smooth_ms(Some("999")), MAX_MOUSE_SMOOTH_MS);
+    }
+
+    #[test]
+    fn paused_motion_is_dropped_only_once_the_title_stops_asking_for_the_camera() {
+        // In play nothing is dropped, however long the camera was not asked for (a hitch).
+        assert!(!drops_paused_motion(false, 1_000_000, 1_000_000 + 10 * LIVE_US));
+        assert!(!drops_paused_motion(false, 0, 5_000_000));
+        // Paused, but the title still asks for the camera: the motion is the camera's.
+        assert!(!drops_paused_motion(true, 1_000_000, 1_000_000 + LIVE_US - 1));
+        // Paused and not asked for [`LIVE_US`], or never asked: dropped.
+        assert!(drops_paused_motion(true, 1_000_000, 1_000_000 + LIVE_US));
+        assert!(drops_paused_motion(true, 0, 5_000_000));
+    }
+
+    #[test]
+    fn without_the_hook_the_title_is_neither_paused_nor_at_its_wheel() {
+        // The image base is 0 in a test (upstream's test sets one under this lock): nothing is read.
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(query_hud_state(), (false, HudMenuState::Unavailable));
+        assert!(!is_radial_wheel_active());
+    }
 
     /// The HUD names hash to the values the title's HUD manager keys by.
     #[test]
