@@ -24,6 +24,8 @@ pub(super) enum Store {
     WheelInvert,
     /// `scroll_scope_zoom`: the wheel zooms rifle scopes.
     ScopeWheelZoom,
+    /// `scope_sensitivity`: the look speed through a zooming scope.
+    ScopeSensitivity,
     VehicleAutoCenter,
 }
 
@@ -58,6 +60,26 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "invert_y", store: Store::InvertY, values: OFF_ON, first: None },
     Start { key: "wheel_invert", store: Store::WheelInvert, values: OFF_ON, first: None },
     Start { key: "scroll_scope_zoom", store: Store::ScopeWheelZoom, values: ON_OFF, first: None },
+    Start {
+        key: "scope_sensitivity",
+        store: Store::ScopeSensitivity,
+        // As `mouse::set_scope_sensitivity` writes them.
+        values: &[
+            ("1.00", "1x"),
+            ("0.90", "0.9x"),
+            ("0.80", "0.8x"),
+            ("0.70", "0.7x"),
+            ("0.60", "0.6x"),
+            ("0.50", "0.5x"),
+            ("0.40", "0.4x"),
+            ("0.30", "0.3x"),
+            ("0.20", "0.2x"),
+            ("0.10", "0.1x"),
+            ("1.25", "1.25x"),
+            ("1.50", "1.5x"),
+        ],
+        first: None,
+    },
     Start {
         key: "controls",
         store: Store::Menu,
@@ -215,7 +237,7 @@ pub(super) fn name(text: &'static str) -> &'static str {
 pub(super) fn live_now(o: &Start) -> bool {
     match o.store {
         Store::VehicleAutoCenter => crate::vehicle::auto_center_hook_active(),
-        Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::ScopeWheelZoom => true,
+        Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::ScopeWheelZoom | Store::ScopeSensitivity => true,
         Store::Menu => matches!(
             o.key,
             "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
@@ -297,6 +319,14 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
         Store::WheelInvert => usize::from(mouse::wheel_invert()),
         // ON_OFF: on is the first value.
         Store::ScopeWheelZoom => usize::from(!mouse::scope_wheel_zoom()),
+        Store::ScopeSensitivity => {
+            let sens = mouse::scope_sensitivity();
+            let (index, distance) = o.values.iter().enumerate()
+                .map(|(i, (value, _))| (i, (value.parse::<f32>().expect("numeric scope sensitivity choice") - sens).abs()))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .expect("scope sensitivity presets");
+            return Selection { index, custom: (distance != 0.0).then_some(sens) };
+        }
         Store::VehicleAutoCenter => {
             let value = mouse::vehicle_auto_center_mode().ini_value();
             o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
@@ -456,6 +486,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         Store::InvertY => Some(mouse::set_invert_y(value == "1")),
         Store::WheelInvert => Some(mouse::set_wheel_invert(value == "1")),
         Store::ScopeWheelZoom => Some(mouse::set_scope_wheel_zoom(value == "1")),
+        Store::ScopeSensitivity => Some(mouse::set_scope_sensitivity(value.parse().expect("numeric scope sensitivity choice"))),
         Store::VehicleAutoCenter => Some(mouse::set_vehicle_auto_center_mode(
             mouse::AutoCenterMode::parse(value).expect("vehicle auto-center choice"),
         )),

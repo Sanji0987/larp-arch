@@ -317,6 +317,8 @@
         "look.start.perf_overlay.label": "啟動時的效能面板 (F9)",
         "look.start.prompts.about": "遊戲顯示的按鈕：依連接的手把（自動）、Xbox、PlayStation 或鍵盤按鍵。",
         "look.start.prompts.label": "按鈕圖示",
+        "look.start.scope_sensitivity.about": "僅作用於狙擊步槍和精確射手步槍瞄準鏡的視角速度。使用直接滑鼠視角時，倍率越高本來就越慢；此項縮放所有倍率。其他瞄具不受影響。",
+        "look.start.scope_sensitivity.label": "瞄準鏡靈敏度",
         "look.start.scroll_scope_zoom.about": "使用狙擊步槍或精確射手步槍的瞄準鏡時，滾輪向上放大，向下縮小。",
         "look.start.scroll_scope_zoom.label": "滑鼠滾輪縮放瞄準鏡",
         "look.start.sensitivity.about": "滑鼠移動時鏡頭轉動的幅度（預設 1）。",

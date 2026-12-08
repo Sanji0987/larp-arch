@@ -314,6 +314,8 @@
         "look.start.perf_overlay.label": "Painel de desempenho ao iniciar (F9)",
         "look.start.prompts.about": "Quais botões o jogo mostra: conforme o controle conectado (automático), Xbox, PlayStation ou teclas do teclado.",
         "look.start.prompts.label": "Ícones de botões",
+        "look.start.scope_sensitivity.about": "Velocidade da visão apenas nas lunetas de rifles de precisão e de atirador. Com a câmera direta do mouse, mais zoom já é mais lento; isto ajusta cada nível. As outras miras não mudam.",
+        "look.start.scope_sensitivity.label": "Sensibilidade na luneta",
         "look.start.scroll_scope_zoom.about": "Na luneta de um rifle de precisão ou de atirador, roda para cima aproxima e para baixo afasta.",
         "look.start.scroll_scope_zoom.label": "A roda do mouse dá zoom nas lunetas",
         "look.start.sensitivity.about": "Quanto a câmera gira com o movimento do mouse (1 é o padrão da camada).",

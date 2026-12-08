@@ -192,7 +192,20 @@ static RADIO_WHEEL_LATCH: AtomicU8 = AtomicU8::new(RadioLatchState::Idle as u8);
 /// `scroll_scope_zoom` in `controls.ini` (on by default): through a rifle
 /// scope the wheel zooms ([`super::scopezoom`]).
 static SCOPE_WHEEL_ZOOM: AtomicBool = AtomicBool::new(true);
+/// `scope_sensitivity` in `controls.ini` (1.0 by default: no change): the look
+/// sensitivity multiplier through a rifle scope that zooms
+/// (`crate::vehicle::is_scoped_rifle`), in place of `ads_sensitivity`. Other
+/// sights and fixed scopes aim as they did.
+static SCOPE_SENS_BITS: AtomicU32 = AtomicU32::new(0);
+/// A view narrower than this while aiming such a rifle (vertical degrees) is
+/// through its scope: the scope starts at about 18, aiming without it stays
+/// above 30.
+const SCOPE_VIEW: f32 = 30.0;
+/// Looking through a zooming scope now (set by `mnk_pad`).
+static SCOPED: AtomicBool = AtomicBool::new(false);
 static SCOPE_ZOOM: Mutex<ScopeZoom> = Mutex::new(ScopeZoom::new());
+const MIN_SCOPE_SENS: f32 = 0.1;
+const MAX_SCOPE_SENS: f32 = 2.0;
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
 static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 const DEFAULT_WALK_SCALE: f32 = 0.4;
@@ -1291,6 +1304,7 @@ struct LiveStore {
     invert_y: bool,
     wheel_invert: bool,
     scope_wheel_zoom: bool,
+    scope_sens: f32,
     vehicle_auto_center: AutoCenterMode,
     keyboard_driving: bool,
     enabled: bool,
@@ -1662,6 +1676,7 @@ fn sync_atomics(s: &LiveStore) {
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
     WHEEL_INVERT.store(s.wheel_invert, Ordering::Relaxed);
     SCOPE_WHEEL_ZOOM.store(s.scope_wheel_zoom, Ordering::Relaxed);
+    SCOPE_SENS_BITS.store(s.scope_sens.to_bits(), Ordering::Relaxed);
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
@@ -1888,11 +1903,17 @@ fn store() -> &'static Mutex<LiveStore> {
             );
         }
         let scope_wheel_zoom = custom.get("scroll_scope_zoom").is_none_or(|v| on_off(v));
+        let scope_sens = custom
+            .get("scope_sensitivity")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(1.0, |v| v.clamp(MIN_SCOPE_SENS, MAX_SCOPE_SENS));
         tracing::info!(
             sensitivity = sens,
             invert_y,
             wheel_invert = wheel_inv,
             scroll_scope_zoom = scope_wheel_zoom,
+            scope_sensitivity = scope_sens,
             binds = bindings.buttons.len(),
             profile = profile.as_str(),
             "mouse & keyboard config ready"
@@ -1908,6 +1929,7 @@ fn store() -> &'static Mutex<LiveStore> {
             invert_y,
             wheel_invert: wheel_inv,
             scope_wheel_zoom,
+            scope_sens,
             vehicle_auto_center: auto_center,
             keyboard_driving,
             enabled,
@@ -2046,6 +2068,31 @@ fn write_scope_wheel_zoom(s: &mut LiveStore, on: bool) {
     let val = if on { "1" } else { "0" };
     s.entries.insert("scroll_scope_zoom".to_owned(), val.to_owned());
     s.raw_text = upsert_ini_key(&s.raw_text, "scroll_scope_zoom", &[], val);
+}
+
+/// The saved `scope_sensitivity` (1.0 by default).
+pub(crate) fn scope_sensitivity() -> f32 {
+    let _ = load_config();
+    scope_multiplier()
+}
+
+pub(crate) fn set_scope_sensitivity(mult: f32) -> Result<PathBuf, String> {
+    mutate_and_save(|s| write_scope_sensitivity(s, mult))
+}
+
+fn write_scope_sensitivity(s: &mut LiveStore, mult: f32) {
+    let clamped = mult.clamp(MIN_SCOPE_SENS, MAX_SCOPE_SENS);
+    s.scope_sens = clamped;
+    let val = format!("{clamped:.2}");
+    s.entries.insert("scope_sensitivity".to_owned(), val.clone());
+    s.raw_text = upsert_ini_key(&s.raw_text, "scope_sensitivity", &[], &val);
+}
+
+fn scope_multiplier() -> f32 {
+    match SCOPE_SENS_BITS.load(Ordering::Relaxed) {
+        0 => 1.0,
+        bits => f32::from_bits(bits).clamp(MIN_SCOPE_SENS, MAX_SCOPE_SENS),
+    }
 }
 
 pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathBuf, String> {
@@ -2200,6 +2247,7 @@ pub(crate) struct ControlsImport {
     pub(crate) invert_y: Option<bool>,
     pub(crate) wheel_invert: Option<bool>,
     pub(crate) scope_wheel_zoom: Option<bool>,
+    pub(crate) scope_sensitivity: Option<f32>,
     pub(crate) vehicle_auto_center: Option<AutoCenterMode>,
     pub(crate) keyboard_driving: Option<bool>,
     /// Control key and its checked key text, or `None` to restore the default.
@@ -2217,6 +2265,7 @@ impl ControlsImport {
             self.invert_y.is_some(),
             self.wheel_invert.is_some(),
             self.scope_wheel_zoom.is_some(),
+            self.scope_sensitivity.is_some(),
             self.vehicle_auto_center.is_some(),
             self.keyboard_driving.is_some(),
         ]
@@ -2274,6 +2323,9 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
         }
         if let Some(on) = c.scope_wheel_zoom {
             write_scope_wheel_zoom(s, on);
+        }
+        if let Some(mult) = c.scope_sensitivity {
+            write_scope_sensitivity(s, mult);
         }
         if let Some(mode) = c.vehicle_auto_center {
             s.vehicle_auto_center = mode;
@@ -2736,6 +2788,7 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
         "invert_y = 0".to_owned(),
         "wheel_invert = 0".to_owned(),
         "scroll_scope_zoom = 1".to_owned(),
+        "scope_sensitivity = 1.00".to_owned(),
         format!(
             "keyboard_driving = {}",
             if keyboard_driving { "1" } else { "0" }
@@ -2757,6 +2810,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.invert_y = false;
         s.wheel_invert = false;
         s.scope_wheel_zoom = true;
+        s.scope_sens = 1.0;
         s.vehicle_auto_center = default_vehicle_auto_center();
         s.enabled = controls_mode() != ControlsMode::Pad;
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
@@ -2883,6 +2937,7 @@ pub(super) fn discard_motion() {
     *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
     crate::mousehook::clear_motion();
     *RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner()) = RadialWheel::default();
+    SCOPED.store(false, Ordering::Relaxed);
     SCOPE_ZOOM.lock().unwrap_or_else(|e| e.into_inner()).reset();
     reset_look_filter();
 }
@@ -2895,14 +2950,23 @@ pub fn look_sensitivity() -> f32 {
     f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01)
 }
 
-/// Runtime camera look: `look_sensitivity()` times `ads_sensitivity` while
-/// aiming a weapon. Used by `mnk_pad` and the direct mouse camera.
+/// Runtime camera look: `look_sensitivity()` times `scope_sensitivity` through
+/// a rifle scope, else times `ads_sensitivity` while aiming a weapon. Used by
+/// `mnk_pad` and the direct mouse camera.
 pub fn camera_look_sensitivity() -> f32 {
-    effective_look_sensitivity(
-        look_sensitivity(),
+    let (mult, applies) = aim_multiplier(
         ads_multiplier(),
         ARMED_AIMING.load(Ordering::Relaxed),
-    )
+        scope_multiplier(),
+        SCOPED.load(Ordering::Relaxed),
+    );
+    effective_look_sensitivity(look_sensitivity(), mult, applies)
+}
+
+/// The multiplier aiming asks for now, and whether it applies: the scope's
+/// through a scope when it is set, else the weapon aim's.
+fn aim_multiplier(ads: f32, armed_aiming: bool, scope: f32, scoped: bool) -> (f32, bool) {
+    if scoped && scope != 1.0 { (scope, true) } else { (ads, armed_aiming) }
 }
 
 /// `base`, times `ads_mult` while aiming a weapon (`ads_sensitivity`).
@@ -2918,10 +2982,48 @@ fn ads_multiplier() -> f32 {
 }
 
 /// Whether the weapon-aware extras (`lmb_melee`, `ads_sensitivity`, the scope
-/// zoom) want the equipped weapon read (`crate::vehicle::install`).
+/// settings) want the equipped weapon read (`crate::vehicle::install`).
 pub fn weapon_read_wanted() -> bool {
     let _ = load_config();
-    LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0 || SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)
+    LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0 || scope_wanted()
+}
+
+fn scope_wanted() -> bool {
+    SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed) || scope_multiplier() != 1.0
+}
+
+/// Looking through a scope that zooms: `aiming` (on foot, nothing over the
+/// view) a `weapon` that has one, and the title's `view` narrowed. Once seen
+/// it holds while aim does, so zooming the scope back out does not lose it.
+/// The view alone does not tell: other sights narrow it to about 21 degrees.
+fn through_scope(aiming: bool, weapon: Option<u32>, view: Option<f32>, was: bool) -> bool {
+    aiming
+        && weapon.is_some_and(crate::vehicle::is_scoped_rifle)
+        && (was || view.is_some_and(|v| v < SCOPE_VIEW))
+}
+
+/// The view that scoped look speed is measured from: about the title's own
+/// aiming view, vertical degrees.
+const UNZOOMED_VIEW: f32 = 50.0;
+
+/// What `view` degrees turns at, against [`UNZOOMED_VIEW`], for the picture
+/// to move as far for the same mouse movement: smaller the more it magnifies.
+fn magnified_scale(view: f32) -> f32 {
+    let half_tan = |v: f32| (v.to_radians() / 2.0).tan();
+    (half_tan(view) / half_tan(UNZOOMED_VIEW)).clamp(0.05, 1.0)
+}
+
+/// The direct camera's zoom scale: the title's own, and through a scope no
+/// more than the magnification asks for.
+pub fn scoped_zoom_scale(title: f32) -> f32 {
+    zoom_scale(title, SCOPED.load(Ordering::Relaxed), crate::fov::title_view())
+}
+
+fn zoom_scale(title: f32, scoped: bool, view: Option<f32>) -> f32 {
+    match view {
+        Some(view) if scoped => title.min(magnified_scale(view)),
+        _ => title,
+    }
 }
 
 /// What the wheel's movement presses through a zooming scope: D-pad Up (in)
@@ -5196,14 +5298,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         apply_soft_trigger(true, scale, &mut left_trigger, &mut right_trigger);
     }
 
-    // A zooming scope takes the wheel (D-pad Up / Down, [`ScopeZoom`]); everywhere
-    // else a notch is a press of its own as before. The seat and the weapon are
-    // read only while aim is held.
+    // A zooming scope has its own look speed and takes the wheel (D-pad Up / Down,
+    // [`ScopeZoom`]); everywhere else a notch is a press of its own as before. The
+    // seat and the weapon are read only while aim is held.
     let aiming = left_trigger > 0.5
         && !wheel_open
         && !map_open
         && crate::vehicle::seat() == crate::vehicle::Seat::None;
     let weapon = if aiming { crate::vehicle::equipped_weapon_hash() } else { None };
+    let scoped = through_scope(aiming, weapon, crate::fov::title_view(), SCOPED.load(Ordering::Relaxed));
+    SCOPED.store(scoped, Ordering::Relaxed);
     let zooming = SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)
         && weapon.is_some_and(crate::vehicle::is_scoped_rifle);
     buttons |= if zooming {
@@ -6627,6 +6731,48 @@ mod tests {
         zoom.reset();
         assert_eq!(scope_zoom_buttons(&mut zoom, 0, 3_020_000), 0);
         assert_eq!(scope_zoom_buttons(&mut zoom, -120, 4_000_000), DOWN);
+    }
+
+    #[test]
+    fn scope_sensitivity_replaces_the_aim_one_only_through_a_scope() {
+        assert_eq!(aim_multiplier(1.0, false, 0.8, true), (0.8, true));
+        assert_eq!(aim_multiplier(0.5, true, 0.8, true), (0.8, true));
+        assert_eq!(aim_multiplier(0.5, true, 0.8, false), (0.5, true));
+        assert_eq!(aim_multiplier(0.5, true, 1.0, true), (0.5, true), "unset: as before");
+        assert_eq!(aim_multiplier(1.0, false, 0.8, false), (1.0, false));
+    }
+
+    #[test]
+    fn a_scope_turns_slower_the_more_it_magnifies() {
+        assert!((magnified_scale(UNZOOMED_VIEW) - 1.0).abs() < 1e-6);
+        let (low, high) = (magnified_scale(18.18), magnified_scale(8.7));
+        assert!((low - 0.343).abs() < 0.002, "{low}");
+        assert!((high - 0.163).abs() < 0.002, "{high}");
+        assert_eq!(zoom_scale(1.0, true, Some(8.7)), high);
+        assert_eq!(zoom_scale(0.1, true, Some(8.7)), 0.1, "the title's own, when lower");
+        assert_eq!(zoom_scale(1.0, false, Some(8.7)), 1.0, "not a scope");
+        assert_eq!(zoom_scale(0.8, true, None), 0.8);
+    }
+
+    #[test]
+    fn only_a_zooming_scope_aimed_through_is_a_scope() {
+        let rifle = Some(0x26ce_0483);
+        // Aiming the rifle without its scope keeps the view wide.
+        for view in [54.0, 45.0, 35.0, SCOPE_VIEW] {
+            assert!(!through_scope(true, rifle, Some(view), false), "{view}");
+        }
+        for view in [26.0, 18.2, 8.6] {
+            assert!(through_scope(true, rifle, Some(view), false), "{view}");
+        }
+        // Weapons seen in play whose sights narrow the view and do not zoom.
+        for (weapon, view) in [(0x77cb_0c4d, 21.1), (0x9909_9ecd, 21.7)] {
+            assert!(!through_scope(true, Some(weapon), Some(view), false), "{weapon:08x}");
+            assert!(!through_scope(true, Some(weapon), Some(view), true), "switched to while aiming");
+        }
+        assert!(through_scope(true, rifle, Some(40.0), true), "zoomed back out, aim still held");
+        assert!(!through_scope(false, rifle, Some(13.0), true), "aim let go");
+        assert!(!through_scope(true, None, Some(13.0), false), "weapon unknown");
+        assert!(!through_scope(true, rifle, None, false), "view unknown");
     }
 
     #[test]

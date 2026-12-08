@@ -318,6 +318,8 @@
         "look.start.perf_overlay.label": "启动时的性能面板 (F9)",
         "look.start.prompts.about": "游戏显示的按钮：按所连接的手柄（自动）、Xbox、PlayStation 或键盘按键。",
         "look.start.prompts.label": "按钮图标",
+        "look.start.scope_sensitivity.about": "仅作用于狙击步枪和精确射手步枪瞄准镜的视角速度。使用直接鼠标视角时，倍率越高本来就越慢；此项缩放所有倍率。其他瞄具不受影响。",
+        "look.start.scope_sensitivity.label": "瞄准镜灵敏度",
         "look.start.scroll_scope_zoom.about": "使用狙击步枪或精确射手步枪的瞄准镜时，滚轮向上放大，向下缩小。",
         "look.start.scroll_scope_zoom.label": "鼠标滚轮缩放瞄准镜",
         "look.start.sensitivity.about": "鼠标移动时镜头转动的幅度（默认 1）。",
