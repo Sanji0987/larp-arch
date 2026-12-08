@@ -33,6 +33,7 @@ use std::sync::atomic::{
 };
 use std::time::Instant;
 
+use super::scopezoom::ScopeZoom;
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
     UP, VIEW, X, Y, KeyState,
@@ -188,6 +189,10 @@ impl RadioLatchState {
 /// keeps D-pad Left latched across `Tab` (`LB`), while a `Tab`-first chord cannot
 /// be hijacked if `Tab` is momentarily lifted while `Q` stays held.
 static RADIO_WHEEL_LATCH: AtomicU8 = AtomicU8::new(RadioLatchState::Idle as u8);
+/// `scroll_scope_zoom` in `controls.ini` (on by default): through a rifle
+/// scope the wheel zooms ([`super::scopezoom`]).
+static SCOPE_WHEEL_ZOOM: AtomicBool = AtomicBool::new(true);
+static SCOPE_ZOOM: Mutex<ScopeZoom> = Mutex::new(ScopeZoom::new());
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
 static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 const DEFAULT_WALK_SCALE: f32 = 0.4;
@@ -1285,6 +1290,7 @@ struct LiveStore {
     sens: f32,
     invert_y: bool,
     wheel_invert: bool,
+    scope_wheel_zoom: bool,
     vehicle_auto_center: AutoCenterMode,
     keyboard_driving: bool,
     enabled: bool,
@@ -1655,6 +1661,7 @@ fn sync_atomics(s: &LiveStore) {
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
     WHEEL_INVERT.store(s.wheel_invert, Ordering::Relaxed);
+    SCOPE_WHEEL_ZOOM.store(s.scope_wheel_zoom, Ordering::Relaxed);
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
@@ -1880,10 +1887,12 @@ fn store() -> &'static Mutex<LiveStore> {
                 "mouse & keyboard: puzzle drag / pilot-seat flight keys"
             );
         }
+        let scope_wheel_zoom = custom.get("scroll_scope_zoom").is_none_or(|v| on_off(v));
         tracing::info!(
             sensitivity = sens,
             invert_y,
             wheel_invert = wheel_inv,
+            scroll_scope_zoom = scope_wheel_zoom,
             binds = bindings.buttons.len(),
             profile = profile.as_str(),
             "mouse & keyboard config ready"
@@ -1898,6 +1907,7 @@ fn store() -> &'static Mutex<LiveStore> {
             sens,
             invert_y,
             wheel_invert: wheel_inv,
+            scope_wheel_zoom,
             vehicle_auto_center: auto_center,
             keyboard_driving,
             enabled,
@@ -2020,6 +2030,22 @@ pub(crate) fn set_wheel_invert(on: bool) -> Result<PathBuf, String> {
         s.entries.insert("wheel_invert".to_owned(), val.to_owned());
         s.raw_text = upsert_ini_key(&s.raw_text, "wheel_invert", &[], val);
     })
+}
+
+pub(crate) fn scope_wheel_zoom() -> bool {
+    let _ = load_config();
+    SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_scope_wheel_zoom(on: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| write_scope_wheel_zoom(s, on))
+}
+
+fn write_scope_wheel_zoom(s: &mut LiveStore, on: bool) {
+    s.scope_wheel_zoom = on;
+    let val = if on { "1" } else { "0" };
+    s.entries.insert("scroll_scope_zoom".to_owned(), val.to_owned());
+    s.raw_text = upsert_ini_key(&s.raw_text, "scroll_scope_zoom", &[], val);
 }
 
 pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathBuf, String> {
@@ -2173,6 +2199,7 @@ pub(crate) struct ControlsImport {
     pub(crate) sensitivity: Option<f32>,
     pub(crate) invert_y: Option<bool>,
     pub(crate) wheel_invert: Option<bool>,
+    pub(crate) scope_wheel_zoom: Option<bool>,
     pub(crate) vehicle_auto_center: Option<AutoCenterMode>,
     pub(crate) keyboard_driving: Option<bool>,
     /// Control key and its checked key text, or `None` to restore the default.
@@ -2189,6 +2216,7 @@ impl ControlsImport {
             self.sensitivity.is_some(),
             self.invert_y.is_some(),
             self.wheel_invert.is_some(),
+            self.scope_wheel_zoom.is_some(),
             self.vehicle_auto_center.is_some(),
             self.keyboard_driving.is_some(),
         ]
@@ -2243,6 +2271,9 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
             let val = if on { "1" } else { "0" };
             s.entries.insert("wheel_invert".to_owned(), val.to_owned());
             s.raw_text = upsert_ini_key(&s.raw_text, "wheel_invert", &[], val);
+        }
+        if let Some(on) = c.scope_wheel_zoom {
+            write_scope_wheel_zoom(s, on);
         }
         if let Some(mode) = c.vehicle_auto_center {
             s.vehicle_auto_center = mode;
@@ -2704,6 +2735,7 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
         "wheel_invert = 0".to_owned(),
+        "scroll_scope_zoom = 1".to_owned(),
         format!(
             "keyboard_driving = {}",
             if keyboard_driving { "1" } else { "0" }
@@ -2724,6 +2756,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
+        s.scope_wheel_zoom = true;
         s.vehicle_auto_center = default_vehicle_auto_center();
         s.enabled = controls_mode() != ControlsMode::Pad;
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
@@ -2850,6 +2883,7 @@ pub(super) fn discard_motion() {
     *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
     crate::mousehook::clear_motion();
     *RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner()) = RadialWheel::default();
+    SCOPE_ZOOM.lock().unwrap_or_else(|e| e.into_inner()).reset();
     reset_look_filter();
 }
 
@@ -2883,11 +2917,21 @@ fn ads_multiplier() -> f32 {
     }
 }
 
-/// Whether the weapon-aware extras (`lmb_melee`, `ads_sensitivity`) want the
-/// equipped weapon read (`crate::vehicle::install`).
+/// Whether the weapon-aware extras (`lmb_melee`, `ads_sensitivity`, the scope
+/// zoom) want the equipped weapon read (`crate::vehicle::install`).
 pub fn weapon_read_wanted() -> bool {
     let _ = load_config();
-    LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0
+    LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0 || SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)
+}
+
+/// What the wheel's movement presses through a zooming scope: D-pad Up (in)
+/// or Down (out), one press a notch ([`ScopeZoom`]).
+fn scope_zoom_buttons(zoom: &mut ScopeZoom, wheel: i32, now: u64) -> u32 {
+    match zoom.poll(wheel, now) {
+        1 => UP,
+        -1 => DOWN,
+        _ => 0,
+    }
 }
 
 /// On foot and unarmed, LMB also presses X (melee) when `lmb_melee` is on.
@@ -5136,9 +5180,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         )
     };
 
-    let wheel = wheel_press();
-    buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
-
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
     // is not itself bound to a mouse button and, in the pilot's seat, while no
@@ -5154,6 +5195,25 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         };
         apply_soft_trigger(true, scale, &mut left_trigger, &mut right_trigger);
     }
+
+    // A zooming scope takes the wheel (D-pad Up / Down, [`ScopeZoom`]); everywhere
+    // else a notch is a press of its own as before. The seat and the weapon are
+    // read only while aim is held.
+    let aiming = left_trigger > 0.5
+        && !wheel_open
+        && !map_open
+        && crate::vehicle::seat() == crate::vehicle::Seat::None;
+    let weapon = if aiming { crate::vehicle::equipped_weapon_hash() } else { None };
+    let zooming = SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)
+        && weapon.is_some_and(crate::vehicle::is_scoped_rifle);
+    buttons |= if zooming {
+        let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+        scope_zoom_buttons(&mut SCOPE_ZOOM.lock().unwrap_or_else(|e| e.into_inner()), wheel, super::now())
+    } else {
+        SCOPE_ZOOM.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        wheel_scroll_buttons(wheel_press(), wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed))
+    };
+
     let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
     let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
     if driving {
@@ -6555,6 +6615,18 @@ mod tests {
         assert!(deliberate_motion(-4, 0));
         assert!(deliberate_motion(2, 2));
         assert!(deliberate_motion(i32::MIN, i32::MIN));
+    }
+
+    #[test]
+    fn the_wheel_zooms_through_a_scope() {
+        let mut zoom = ScopeZoom::new();
+        // The scope's camera settles first.
+        assert_eq!(scope_zoom_buttons(&mut zoom, 0, 2_000_000), 0);
+        assert_eq!(scope_zoom_buttons(&mut zoom, 120, 3_000_000), UP);
+        // The scope drops mid-press (the poll resets it): D-pad Up goes at once.
+        zoom.reset();
+        assert_eq!(scope_zoom_buttons(&mut zoom, 0, 3_020_000), 0);
+        assert_eq!(scope_zoom_buttons(&mut zoom, -120, 4_000_000), DOWN);
     }
 
     #[test]

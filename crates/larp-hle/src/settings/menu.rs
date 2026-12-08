@@ -123,6 +123,7 @@ enum ControlRow {
     Sensitivity,
     InvertY,
     WheelInvert,
+    ScopeZoom,
     VehicleAutoCenter,
     KeyboardDriving,
     Bind(usize),
@@ -136,6 +137,7 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::Sensitivity,
         ControlRow::InvertY,
         ControlRow::WheelInvert,
+        ControlRow::ScopeZoom,
         ControlRow::VehicleAutoCenter,
         ControlRow::KeyboardDriving,
     ];
@@ -695,6 +697,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         ControlRow::Enabled
         | ControlRow::InvertY
         | ControlRow::WheelInvert
+        | ControlRow::ScopeZoom
         | ControlRow::KeyboardDriving
         | ControlRow::ResetDefaults => 2,
         ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
@@ -713,6 +716,7 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
         ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
         ControlRow::InvertY => usize::from(mouse::look_invert_y()),
         ControlRow::WheelInvert => usize::from(mouse::wheel_invert()),
+        ControlRow::ScopeZoom => usize::from(mouse::scope_wheel_zoom()),
         ControlRow::VehicleAutoCenter => match mouse::vehicle_auto_center_mode() {
             mouse::AutoCenterMode::Off => 0,
             mouse::AutoCenterMode::Auto => 1,
@@ -743,7 +747,11 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
             mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)],
         )
         .to_owned(),
-        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert | ControlRow::KeyboardDriving => {
+        ControlRow::Enabled
+        | ControlRow::InvertY
+        | ControlRow::WheelInvert
+        | ControlRow::KeyboardDriving
+        | ControlRow::ScopeZoom => {
             control_on_off(idx).to_owned()
         }
         ControlRow::VehicleAutoCenter => match idx {
@@ -835,6 +843,16 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                 );
                 let log = format!("Invert wheel scroll -> {} ({file})", if on { "on" } else { "off" });
                 (ui, log)
+            })
+        }
+        ControlRow::ScopeZoom => {
+            let on = idx != 0;
+            mouse::set_scope_wheel_zoom(on).map(|p| {
+                format!(
+                    "Wheel zooms scopes -> {} ({})",
+                    if on { "on" } else { "off" },
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                )
             })
         }
         ControlRow::VehicleAutoCenter => {
@@ -1159,6 +1177,12 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             on_off(mouse::wheel_invert()),
             "menu.when.now",
             text("controls.about.invert_wheel"),
+        ),
+        ControlRow::ScopeZoom => (
+            "Wheel zooms scopes",
+            on_off(mouse::scope_wheel_zoom()),
+            "now",
+            "Aiming through a sniper or marksman scope: wheel up zooms in, wheel down zooms out.",
         ),
         ControlRow::VehicleAutoCenter => (
             text("controls.vehicle_auto_center.label"),

@@ -22,6 +22,8 @@ pub(super) enum Store {
     Sensitivity,
     InvertY,
     WheelInvert,
+    /// `scroll_scope_zoom`: the wheel zooms rifle scopes.
+    ScopeWheelZoom,
     VehicleAutoCenter,
 }
 
@@ -55,6 +57,7 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "invert_y", store: Store::InvertY, values: OFF_ON, first: None },
     Start { key: "wheel_invert", store: Store::WheelInvert, values: OFF_ON, first: None },
+    Start { key: "scroll_scope_zoom", store: Store::ScopeWheelZoom, values: ON_OFF, first: None },
     Start {
         key: "controls",
         store: Store::Menu,
@@ -212,7 +215,7 @@ pub(super) fn name(text: &'static str) -> &'static str {
 pub(super) fn live_now(o: &Start) -> bool {
     match o.store {
         Store::VehicleAutoCenter => crate::vehicle::auto_center_hook_active(),
-        Store::Sensitivity | Store::InvertY | Store::WheelInvert => true,
+        Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::ScopeWheelZoom => true,
         Store::Menu => matches!(
             o.key,
             "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
@@ -292,6 +295,8 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
         }
         Store::InvertY => usize::from(mouse::look_invert_y()),
         Store::WheelInvert => usize::from(mouse::wheel_invert()),
+        // ON_OFF: on is the first value.
+        Store::ScopeWheelZoom => usize::from(!mouse::scope_wheel_zoom()),
         Store::VehicleAutoCenter => {
             let value = mouse::vehicle_auto_center_mode().ini_value();
             o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
@@ -450,6 +455,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         Store::Sensitivity => Some(mouse::set_sensitivity(value.parse().expect("numeric sensitivity choice"))),
         Store::InvertY => Some(mouse::set_invert_y(value == "1")),
         Store::WheelInvert => Some(mouse::set_wheel_invert(value == "1")),
+        Store::ScopeWheelZoom => Some(mouse::set_scope_wheel_zoom(value == "1")),
         Store::VehicleAutoCenter => Some(mouse::set_vehicle_auto_center_mode(
             mouse::AutoCenterMode::parse(value).expect("vehicle auto-center choice"),
         )),
