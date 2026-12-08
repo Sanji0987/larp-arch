@@ -13,8 +13,9 @@ const HOLD_US: u64 = 80_000;
 const GAP_US: u64 = 50_000;
 /// How long the scope has to be up before a press: its camera takes a moment.
 const SETTLE_US: u64 = 150_000;
-/// Notches kept waiting at most.
-const MOST: i32 = 8;
+/// Notches kept waiting at most. Short, so a fast spin does not leave the title
+/// a long run of presses to get through before it takes the other way.
+const MOST: i32 = 3;
 
 pub(super) struct ScopeZoom {
     up_since: Option<u64>,
