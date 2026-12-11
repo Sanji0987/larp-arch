@@ -11,7 +11,7 @@
 
 ## Base
 
-Upstream `upstream` `main` at `9344c6e` (2026-12-11), plus four Wine survival fixes, one
+Upstream `upstream` `main` at `2447376` (2026-12-11), plus four Wine survival fixes, one
 release-telemetry commit, the fork's mouse & keyboard commits, five upstream PRs carried until they
 merge (`#3362`, `#4872`, `#3527`, `#3931`, `#3932`), and CachyOS build tooling. Zero another fork cross-ports.
 
@@ -59,6 +59,6 @@ cnf-cachyos/
 To see the exact delta at any time:
 
 ```sh
-git log --oneline 9344c6e..HEAD
-git diff --stat 9344c6e HEAD
+git log --oneline 2447376..HEAD
+git diff --stat 2447376 HEAD
 ```

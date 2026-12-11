@@ -11,10 +11,12 @@
 
 - **Upstream:** `upstream`. Development and review happen on `the upstream repository`;
   `the upstream repository` mirrors the same `main`.
-- **Upstream base:** `main` at `9344c6e` (2026-12-11).
-- **Fork delta:** a short stack of commits on top of that base (`git log --oneline 9344c6e..HEAD`):
+- **Upstream base:** `main` at `2447376` (2026-12-11; the previous base was `9344c6e`).
+- **Fork delta:** a short stack of commits on top of that base (`git log --oneline 2447376..HEAD`):
   four Wine survival fixes, one release-telemetry commit, the fork's mouse & keyboard commits, five
-  upstream PRs carried until upstream merges them, and tooling/docs. Section 2 lists them.
+  upstream PRs carried until upstream merges them, and tooling/docs. Section 2 lists them. Re-based from
+  `9344c6e` with two test merges: the turn-limit test beside upstream's render-phase test, and `#4872`'s
+  focus retake beside upstream's pad map-cursor ownership (`#4276`; its tests use `INPUT_TEST_LOCK`).
 - **Zero another fork cross-ports.** Nothing is ported from another fork or any other fork. These come straight from
   upstream and must not be re-applied here:
   - Classic PC as the default controls profile (`#2471`) and the direct 1:1 mouse camera (`1cb294f`).
@@ -25,7 +27,7 @@
   `LARP_VKD3D_APP_CACHE`), VRAM-pressure texture drop (`LARP_CARD_BUDGET_MB`), live commit mem-guard,
   shared shader code-table pool, Wayland cursor mouse source; `#3527`'s follow-up `7bc04c0` (a per-button
   state rewrite that predates upstream's held/pressed word; the fork guards the same race in one line).
-- **Snapshots (never rewritten):** tag `good/20261211-dd55ec8` (this branch's build, approved in play;
+- **Snapshots (never rewritten):** tag `good/20261211-dd55ec8` (the same stack on `9344c6e`, approved in play;
   compare new builds against it), tag `good/20261211-smooth30` (`0620141`, the last build on `d964563`,
   which played very well), `backup/20261208-9b3d8db` (the `9b3d8db` sync, which
   played worse than the build before it), `backup/pre-9b3d8db-sync` (`0620141`, on `d964563`),
@@ -34,7 +36,7 @@
 
 ---
 
-## 2. Fork Commits (on top of `9344c6e`)
+## 2. Fork Commits (on top of `2447376`)
 
 ### Wine survival fixes (4)
 
