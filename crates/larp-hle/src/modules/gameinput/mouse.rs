@@ -912,7 +912,14 @@ fn release_buttons_let_go() {
         }
     };
     // SAFETY: a plain query of a virtual key's state.
-    let gone = buttons_let_go(held, super::now(), &down_at, |bit| unsafe { GetAsyncKeyState(vk(bit)) } < 0);
+    let mut gone = buttons_let_go(held, super::now(), &down_at, |bit| unsafe { GetAsyncKeyState(vk(bit)) } < 0);
+    // A button pressed again while this ran has a new down time: it stays held.
+    for bit in [MB_LEFT, MB_RIGHT, MB_MIDDLE, MB_X1, MB_X2] {
+        let i = bit.trailing_zeros() as usize;
+        if gone & bit != 0 && BUTTON_DOWN_AT[i].load(Ordering::Relaxed) != down_at[i] {
+            gone &= !bit;
+        }
+    }
     if gone != 0 {
         MOUSE_BUTTONS.fetch_and(!(gone | gone << PRESSED_SHIFT), Ordering::Relaxed);
     }
