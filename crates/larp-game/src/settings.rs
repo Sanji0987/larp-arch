@@ -76,6 +76,9 @@ pub enum Target {
     /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as
     /// the title draws them.
     LensFlares,
+    /// The title's depth of field (`larp_hle::screenfx`): 0 left out, 1 as
+    /// the title draws it.
+    DepthOfField,
     /// The gameplay camera's horizontal field of view at 16:9 in one view,
     /// degrees (`larp_hle::fov`).
     Fov(FovView),
@@ -121,7 +124,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
-            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField => Some("on"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
@@ -153,6 +156,7 @@ impl Target {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::DepthOfField
             | Target::Fov(_)
             | Target::Language
             | Target::CrowdDensity
@@ -703,6 +707,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "Experimental: the blur the camera's lens gives what is nearer or farther than where it is focused, also when aiming. Off keeps all of the picture sharp. Focus planes a scene sets itself stay. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "weather_fix",
         page: Page::Picture,
         label: "Weather fix",
@@ -928,7 +942,12 @@ mod picture_effect_tests {
     #[test]
     fn the_screen_effects_are_switches_of_the_menu_and_the_file_with_no_variable() {
         for (key, target) in
-            [("vignette", Target::Vignette), ("film_grain", Target::FilmGrain), ("lens_flares", Target::LensFlares)]
+            [
+                ("vignette", Target::Vignette),
+                ("film_grain", Target::FilmGrain),
+                ("lens_flares", Target::LensFlares),
+                ("depth_of_field", Target::DepthOfField),
+            ]
         {
             let s = option(key);
             assert_eq!(s.target, target);

@@ -1,5 +1,6 @@
 //! The title's screen effects that can be turned off, build 1.0.2.1 only:
-//! the settings' `vignette`, `film_grain` and `lens_flares` rows.
+//! the settings' `vignette`, `film_grain`, `lens_flares` and `depth_of_field`
+//! rows.
 //!
 //! Once a frame the title builds its post-processing settings from the
 //! frame's time-of-day values (one `f32` a variable) and the vignettes asked
@@ -16,13 +17,25 @@
 //!   bottom and sides) white, which is its default;
 //! - the film grain: `postfx_noise` 0, which is its default (what the title
 //!   itself has where no time of day gives it one);
-//! - the lens flares: `postfx_lens_flares_intensity` 0.
+//! - the lens flares: `postfx_lens_flares_intensity` 0;
+//! - the depth of field: `postfx_dof_fnumber` 1000, and the weight that gives
+//!   it the time of day's f-number over the camera's 1. The builder hands the
+//!   frame's f-number, focal length and focus distance to the camera's lens
+//!   (`0x140983660`), which blends each between the camera's own and the time
+//!   of day's by a weight of its own (indices 0x298 for the f-number, 0x299
+//!   the focal length, 0x29a the focus distance; each clamped to 0..1, all 0
+//!   by default, so the camera's lens is the one normally used). At f/1000
+//!   the aperture is f/1000 (0.036 mm at the title's 36 mm) and the near and
+//!   far limits of sharpness (`0x1409838c0`, from the hyperfocal distance)
+//!   take in all of the picture. Where a camera gives focus planes of its own
+//!   instead (its lens's +0x88..+0xa0), those are left as they are.
 //!
 //! How a variable's index is known: the title's table of them (0x1465d9a20,
 //! 24 bytes a variable: its index, its name's hash, its default) has the
 //! name's hash at that index, and the builder reads the value at that index
-//! itself (`VALUES + 4 * index`). The grain and the flares were not yet
-//! watched in game with their rows off, which their rows say.
+//! itself (`VALUES + 4 * index`); the hash is Jenkins' one-at-a-time of the
+//! lower-case name. The grain, the flares and the depth of field were not
+//! yet watched in game with their rows off, which their rows say.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -59,6 +72,9 @@ const VIGNETTE: &[Neutral] = &[
 const FILM_GRAIN: &[Neutral] = &[(0x28f, 1, 0.0)];
 /// `postfx_lens_flares_intensity`.
 const LENS_FLARES: &[Neutral] = &[(0x33c, 1, 0.0)];
+/// The weight of the time of day's f-number over the camera's (0 by
+/// default), and `postfx_dof_fnumber` (8 by default).
+const DEPTH_OF_FIELD: &[Neutral] = &[(0x298, 1, 1.0), (0x29b, 1, 1000.0)];
 
 /// A screen effect of the title's with a row of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,10 +82,11 @@ pub enum Effect {
     Vignette,
     FilmGrain,
     LensFlares,
+    DepthOfField,
 }
 
 impl Effect {
-    pub const ALL: [Effect; 3] = [Effect::Vignette, Effect::FilmGrain, Effect::LensFlares];
+    pub const ALL: [Effect; 4] = [Effect::Vignette, Effect::FilmGrain, Effect::LensFlares, Effect::DepthOfField];
 
     /// The variables that leave it out, and their values.
     const fn neutral(self) -> &'static [Neutral] {
@@ -77,12 +94,13 @@ impl Effect {
             Effect::Vignette => VIGNETTE,
             Effect::FilmGrain => FILM_GRAIN,
             Effect::LensFlares => LENS_FLARES,
+            Effect::DepthOfField => DEPTH_OF_FIELD,
         }
     }
 }
 
 /// Whether each effect is left out, by its place in [`Effect::ALL`].
-static OFF: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
+static OFF: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static RETURN_STUB: AtomicUsize = AtomicUsize::new(0);
 
@@ -117,7 +135,7 @@ pub fn is_off(effect: Effect) -> bool {
 
 /// The effects of `off` (by their place in [`Effect::ALL`]) that are left
 /// out.
-fn left_out(off: [bool; 3]) -> impl Iterator<Item = Effect> {
+fn left_out(off: [bool; 4]) -> impl Iterator<Item = Effect> {
     Effect::ALL.into_iter().filter(move |&e| off[e as usize])
 }
 
@@ -186,7 +204,7 @@ unsafe extern "C" fn building(regs: *mut Regs) {
     let base = BASE.load(Ordering::Acquire);
     let values = (base + VALUES) as *mut f32;
     let stub = RETURN_STUB.load(Ordering::Acquire);
-    if off == [false; 3] || stub == 0 {
+    if off == [false; 4] || stub == 0 {
         return;
     }
     UNDER_WAY.with_borrow_mut(|under_way| {
@@ -231,13 +249,13 @@ unsafe extern "C" fn built(_rax: u64, back_to: *mut u64) {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!("screen effects: not for this build, the vignette, film grain and lens flares options do nothing");
+        tracing::warn!("screen effects: not for this build, the vignette, film grain, lens flares and depth of field options do nothing");
         return;
     }
     let stub = match callhook::after_stub(built) {
         Ok(stub) => stub,
         Err(e) => {
-            tracing::warn!(error = %e, "screen effects: no return stub, the vignette, film grain and lens flares options do nothing");
+            tracing::warn!(error = %e, "screen effects: no return stub, the vignette, film grain, lens flares and depth of field options do nothing");
             return;
         }
     };
@@ -245,8 +263,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     RETURN_STUB.store(stub, Ordering::Release);
     // SAFETY: the caller's promise; the bytes are checked to be that call first.
     match unsafe { callhook::redirect_call(base + BUILD_CALL_SITE, base + BUILDER, building) } {
-        Ok(()) => tracing::info!("screen effects: hook installed (F10: vignette, film grain, lens flares)"),
-        Err(e) => tracing::warn!(error = %e, "screen effects: not hooked, the vignette, film grain and lens flares options do nothing"),
+        Ok(()) => tracing::info!("screen effects: hook installed (F10: vignette, film grain, lens flares, depth of field)"),
+        Err(e) => tracing::warn!(error = %e, "screen effects: not hooked, the vignette, film grain, lens flares and depth of field options do nothing"),
     }
 }
 
@@ -302,11 +320,58 @@ mod tests {
     }
 
     #[test]
+    fn the_depth_of_field_takes_the_time_of_days_f_number_made_one_thousand() {
+        // 0x298: the f-number's weight over the camera's, clamped to 0..1 by
+        // the lens; 0x29b: postfx_dof_fnumber. Its focal length and focus
+        // distance (0x29c, 0x29d) and their weights are left as they are.
+        assert_eq!(Effect::DepthOfField.neutral(), &[(0x298, 1, 1.0), (0x29b, 1, 1000.0)]);
+        let before = values();
+        let mut now = before.clone();
+        let mut saved = Vec::new();
+        // SAFETY: an array holding every index named.
+        unsafe { neutralise(now.as_mut_ptr(), DEPTH_OF_FIELD, &mut saved) };
+        assert_eq!((now[0x298], now[0x29b]), (1.0, 1000.0));
+        for i in [0x299, 0x29a, 0x29c, 0x29d, 0x29e] {
+            assert_eq!(now[i], before[i], "{i:#x} stays");
+        }
+        // SAFETY: as above.
+        unsafe { put_back(now.as_mut_ptr(), &mut saved) };
+        assert_eq!(now, before);
+    }
+
+    /// Jenkins' one-at-a-time hash of the lower-case name, as the title's
+    /// table of variables has it.
+    fn joaat(name: &str) -> u32 {
+        let mut h: u32 = 0;
+        for b in name.bytes() {
+            h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
+            h = h.wrapping_add(h << 10);
+            h ^= h >> 6;
+        }
+        h = h.wrapping_add(h << 3);
+        h ^= h >> 11;
+        h.wrapping_add(h << 15)
+    }
+
+    #[test]
+    fn the_names_hash_as_the_titles_table_has_them() {
+        // The hashes at these indices in the table at 0x1465d9a20 of build
+        // 1.0.2.1 (index, hash, default).
+        // 0x28f: the grain's variable, which the title's own name gives.
+        assert_eq!(joaat("postfx_noise"), 0xaa4d_2860);
+        // 0x29b (default 8), 0x29c (36) and 0x29d (100).
+        assert_eq!(joaat("postfx_dof_fnumber"), 0xf2b1_3f14);
+        assert_eq!(joaat("postfx_dof_focal_length"), 0xb444_a1c8);
+        assert_eq!(joaat("postfx_dof_focus_distance"), 0xf9d9_ddb5);
+        assert_eq!(joaat("POSTFX_DOF_FNUMBER"), joaat("postfx_dof_fnumber"));
+    }
+
+    #[test]
     fn several_effects_off_together_all_come_back() {
         let before = values();
         let mut now = before.clone();
         let mut saved = Vec::new();
-        let off = [true, false, true];
+        let off = [true, false, true, false];
         assert_eq!(left_out(off).collect::<Vec<_>>(), [Effect::Vignette, Effect::LensFlares]);
         for effect in left_out(off) {
             // SAFETY: an array holding every index named.
@@ -317,7 +382,7 @@ mod tests {
         // SAFETY: as above.
         unsafe { put_back(now.as_mut_ptr(), &mut saved) };
         assert_eq!(now, before);
-        assert_eq!(left_out([false; 3]).count(), 0, "nothing is left out by default");
+        assert_eq!(left_out([false; 4]).count(), 0, "nothing is left out by default");
     }
 
     #[test]
