@@ -25,7 +25,8 @@
   `LARP_VKD3D_APP_CACHE`), VRAM-pressure texture drop (`LARP_CARD_BUDGET_MB`), live commit mem-guard,
   shared shader code-table pool, Wayland cursor mouse source; `#3527`'s follow-up `7bc04c0` (a per-button
   state rewrite that predates upstream's held/pressed word; the fork guards the same race in one line).
-- **Snapshots (never rewritten):** tag `good/20261211-smooth30` (`0620141`, the last build on `d964563`,
+- **Snapshots (never rewritten):** tag `good/20261211-dd55ec8` (this branch's build, approved in play;
+  compare new builds against it), tag `good/20261211-smooth30` (`0620141`, the last build on `d964563`,
   which played very well), `backup/20261208-9b3d8db` (the `9b3d8db` sync, which
   played worse than the build before it), `backup/pre-9b3d8db-sync` (`0620141`, on `d964563`),
   `backup/pre-clean-upstream-sync` (`0c350e1`), `backup/pre-v1.1.9-sync` (`9de9f6c`),
