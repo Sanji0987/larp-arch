@@ -38,11 +38,11 @@
 
 ## 2. Fork Commits (on top of `2447376`)
 
-### Wine survival fixes (4)
+### Wine survival fixes (5)
 
 Each is a single, self-contained commit with its own unit test. Fixes 2–4 are gated on `on_wine()`, so
-native Windows behaviour is unchanged (`CONTRIBUTING.md` Rule 2); fix 1 changes the helper shader source
-on every platform, in a form both compilers accept.
+native Windows behaviour is unchanged (`CONTRIBUTING.md` Rule 2); fixes 1 and 19 change shader source on
+every platform, in a form both compilers accept.
 
 1. **`fix(gpu/rt)` — Wine-native RT helper shaders** (`crates/larp-gpu/src/rt.rs`).
    `DECODE`, `POSITIONS`, `INSTANCES` and `TRIANGLES` use `StructuredBuffer<uint>` /
@@ -109,6 +109,21 @@ on every platform, in a form both compilers accept.
 ### Tooling & docs
 
 18. `scripts/build-cachyos.sh`, `FORK_NOTES.md`, `INDEX.md`, and the docs rows for the fork's defaults.
+
+### Added on the test branch `next/upstream-20261211c` (on top of the above)
+
+19. **`fix(gpu/overlay)` — the F10/F9 menu blend pass under Wine** (`crates/larp-gpu/src/overlay.rs`): the
+    pass read a `ByteAddressBuffer` and embedded `[RootSignature(...)]`, which Wine's vkd3d-shader compiler
+    cannot build, so it failed with `E_FAIL` and the menu was drawn solid. Now a `StructuredBuffer<uint>`
+    read and a root signature made from parameters; a D3DCompile test runs under Wine.
+20. **`feat(screenfx)` — a Depth of field row** (experimental, `depth_of_field` in F10 / `settings.ini`, on by
+    default): off gives the time of day's f-number full weight over the camera's (index 0x298 = 1) and makes
+    it f/1000 (`postfx_dof_fnumber`, 0x29b) for the builder's call, then puts both back. Focus planes a
+    camera sets itself stay. Not yet watched in game.
+21. **`#2563`** (crowd and traffic only) — live crowd and traffic density sliders (F10 → Performance,
+    `crowd_density` / `traffic_density`, `LARP_CROWD_DENSITY` / `LARP_TRAFFIC_DENSITY`, 0–150 %, 100 % by
+    default) through five detours of the title's density getters. Its draw-distance slider is left out (it
+    reworks the settings apply path upstream has changed since). Translations from the PR.
 
 ---
 
