@@ -13,7 +13,7 @@
   `the upstream repository` mirrors the same `main`.
 - **Upstream base:** `main` at `9344c6e` (2026-12-11).
 - **Fork delta:** a short stack of commits on top of that base (`git log --oneline 9344c6e..HEAD`):
-  four Wine survival fixes, one release-telemetry commit, the fork's mouse & keyboard commits, three
+  four Wine survival fixes, one release-telemetry commit, the fork's mouse & keyboard commits, five
   upstream PRs carried until upstream merges them, and tooling/docs. Section 2 lists them.
 - **Zero another fork cross-ports.** Nothing is ported from another fork or any other fork. These come straight from
   upstream and must not be re-applied here:
@@ -96,10 +96,15 @@ on every platform, in a form both compilers accept.
     mouse turns are not clipped and DLSS / frame generation get true motion. `LARP_TURN_LIMIT=1` keeps it.
 14. **`#4872`** — takes the mouse back after the map, F10 or a focus loss without needing a mouse move.
 15. **`#3527`** (first commit) — lets go of mouse buttons whose up message the window never got.
+16. **`#3931`** — the mouse wheel zooms sniper and marksman scopes (D-pad Up / Down, one press a notch, at
+    most 3 waiting); `scroll_scope_zoom` in `controls.ini` / F10. Re-fitted to upstream's wheel code: through
+    a zooming scope the wheel goes to the zoom queue, everywhere else upstream's notch presses are unchanged.
+17. **`#3932`** (its last commit; the other two are upstream or `#3931`) — scopes turn slower the more they
+    magnify; `scope_sensitivity` scales every zoom level. Both F10 rows use upstream's settings stores.
 
 ### Tooling & docs
 
-16. `scripts/build-cachyos.sh`, `FORK_NOTES.md`, `INDEX.md`, and the docs rows for the fork's defaults.
+18. `scripts/build-cachyos.sh`, `FORK_NOTES.md`, `INDEX.md`, and the docs rows for the fork's defaults.
 
 ---
 

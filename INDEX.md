@@ -12,8 +12,8 @@
 ## Base
 
 Upstream `upstream` `main` at `9344c6e` (2026-12-11), plus four Wine survival fixes, one
-release-telemetry commit, the fork's mouse & keyboard commits, three upstream PRs carried until they
-merge (`#3362`, `#4872`, `#3527`), and CachyOS build tooling. Zero another fork cross-ports.
+release-telemetry commit, the fork's mouse & keyboard commits, five upstream PRs carried until they
+merge (`#3362`, `#4872`, `#3527`, `#3931`, `#3932`), and CachyOS build tooling. Zero another fork cross-ports.
 
 ## Files the Fork Touches (everything else is upstream, byte for byte)
 
@@ -24,7 +24,8 @@ cnf-cachyos/
 ├── docs/
 │   ├── environment-variables.md                  # LARP_LOG_FILE, LARP_MOUSE_SMOOTH_MS, LARP_VEHICLE_AUTO_CENTER(_DELAY_MS), LARP_TURN_LIMIT
 │   ├── controls-and-input.md                     # Auto-center default auto (3 s hold)
-│   └── controls.example.ini                      # Auto-center comment
+│   └── controls.example.ini                      # Auto-center comment; scroll_scope_zoom, scope_sensitivity (#3931/#3932)
+├── locales/*.json                                # F10 labels for the two scope rows (#3931/#3932)
 ├── apps/larp/src/
 │   ├── run.rs                                    # Under Wine: <data_dir>/larp.log and the stalls.log folder; turn-limit hook (#3362)
 │   └── hooks.rs                                  # Turn-limit hook (#3362)
@@ -35,10 +36,14 @@ cnf-cachyos/
     ├── larp-hle/src/
     │   ├── lib.rs                                # Re-exports on_wine, set_stall_log_dir
     │   ├── mousehook.rs                          # Direct camera: no motion lost over long frames, dropped on pause; 10 ms smoother
-    │   ├── vehicle.rs                            # Auto-center: initial mode auto, 3 s hold
-    │   ├── settings/menu.rs                      # F10 label shows the auto hold
+    │   ├── vehicle.rs                            # Auto-center: initial mode auto, 3 s hold; scoped-rifle and weapon reads (#3931)
+    │   ├── fov.rs                                # The title's view angle for the scope speed (#3932)
+    │   ├── settings/menu.rs                      # F10 label shows the auto hold; scope rows (#3931/#3932)
+    │   ├── settings/extra.rs                     # Scope rows on upstream's settings stores (#3931/#3932)
+    │   ├── settings/share.rs, settings/look.rs   # Scope settings in the shared settings file and look rows (#3931/#3932)
     │   ├── modules/gameinput.rs                  # Mouse retake after map / F10 / focus loss (#4872)
-    │   └── modules/gameinput/mouse.rs            # Wine cursor clip, mouse routing, wheel cursor, retake (#4872), stuck buttons (#3527)
+    │   ├── modules/gameinput/mouse.rs            # Wine cursor clip, mouse routing, wheel cursor, retake (#4872), stuck buttons (#3527), scope zoom + speed (#3931/#3932)
+    │   └── modules/gameinput/scopezoom.rs        # Scope zoom queue (#3931)
     └── larp-gpu/src/
         ├── lib.rs                                # Re-exports on_wine, set_stall_log_dir
         ├── rt.rs                                 # StructuredBuffer<uint> RT helper shaders + D3DCompile test
