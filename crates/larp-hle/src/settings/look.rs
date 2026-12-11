@@ -133,6 +133,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
+    (
+        "look.tab.performance",
+        &[("look.section.world_density", &["crowd_density", "traffic_density"])],
+    ),
 ];
 
 /// The untested options' tabs, by their keys.
@@ -2108,6 +2112,16 @@ pub(super) mod tests {
             dim: false,
             pending: true,
         }
+    }
+
+    #[test]
+    fn performance_tab_includes_the_density_sliders() {
+        let perf = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.performance")
+            .expect("performance tab");
+        assert!(perf.1.iter().any(|(_, items)| items.contains(&"crowd_density")));
+        assert!(perf.1.iter().any(|(_, items)| items.contains(&"traffic_density")));
     }
 
     fn sample(ask_reset: bool) -> View {
