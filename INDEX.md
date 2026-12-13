@@ -11,7 +11,7 @@
 
 ## Base
 
-Upstream `upstream` `main` at `c04fc84d` (2026-12-12), plus three Wine survival fixes (RT helper
+Upstream `upstream` `main` at `1543b9a6` (2026-12-13), plus three Wine survival fixes (RT helper
 shaders, log files, the menu blend pass), one release-telemetry commit, the fork's mouse & keyboard
 commits, five upstream PRs carried until they merge (`#3362`, `#4872`, `#3527`, `#3931`, `#3932`), a
 depth of field row, `#2563`'s crowd and traffic sliders, and CachyOS build tooling. Zero another fork
@@ -45,11 +45,11 @@ cnf-cachyos/
     │   ├── screenfx.rs                           # Depth of field: f-number weight 1, f/1000 for the builder's call
     │   ├── population.rs                         # Crowd and traffic scales for the detours (#2563)
     │   ├── settings.rs                           # Density and depth of field options wired
-    │   ├── settings/menu.rs                      # F10 label shows the auto hold; scope rows (#3931/#3932)
+    │   ├── settings/menu.rs                      # F10 label shows the auto hold; scope rows (#3931/#3932); Smooth keyboard steering row
     │   ├── settings/extra.rs                     # Scope rows on upstream's settings stores (#3931/#3932)
     │   ├── settings/share.rs, settings/look.rs   # Scope settings in the shared settings file and look rows (#3931/#3932)
     │   ├── modules/gameinput.rs                  # Mouse retake after map / F10 / focus loss (#4872)
-    │   ├── modules/gameinput/mouse.rs            # Wine cursor clip, mouse routing, wheel cursor, retake (#4872), stuck buttons (#3527), scope zoom + speed (#3931/#3932)
+    │   ├── modules/gameinput/mouse.rs            # Wine cursor clip, mouse routing, wheel cursor (upstream #3890 selector removed), smooth steering setter, retake (#4872), stuck buttons (#3527), scope zoom + speed (#3931/#3932)
     │   └── modules/gameinput/scopezoom.rs        # Scope zoom queue (#3931)
     └── larp-gpu/src/
         ├── lib.rs                                # Re-exports set_stall_log_dir
@@ -65,6 +65,6 @@ cnf-cachyos/
 To see the exact delta at any time:
 
 ```sh
-git log --oneline c04fc84d..HEAD
-git diff --stat c04fc84d HEAD
+git log --oneline 1543b9a6..HEAD
+git diff --stat 1543b9a6 HEAD
 ```

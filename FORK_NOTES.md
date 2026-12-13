@@ -11,11 +11,17 @@
 
 - **Upstream:** `upstream`. Development and review happen on `the upstream repository`;
   `the upstream repository` mirrors the same `main`.
-- **Upstream base:** `main` at `c04fc84d` (2026-12-12; the previous bases were `2447376` and `9344c6e`).
-- **Fork delta:** a short stack of commits on top of that base (`git log --oneline c04fc84d..HEAD`):
+- **Upstream base:** `main` at `1543b9a6` (2026-12-13; the previous bases were `c04fc84d`, `2447376` and
+  `9344c6e`).
+- **Fork delta:** a short stack of commits on top of that base (`git log --oneline 1543b9a6..HEAD`):
   three Wine survival fixes, one release-telemetry commit, the fork's mouse & keyboard commits, five
   upstream PRs carried until upstream merges them, the depth of field row, `#2563`'s density sliders, and
-  tooling/docs. Section 2 lists them. The `c04fc84d` re-base dropped two fixes upstream now has (the
+  a Smooth keyboard steering row, and tooling/docs. Section 2 lists them. The `1543b9a6` re-base kept the
+  fork's input over upstream's: upstream's radial wheel selector (`#3890`) is taken out (its statics,
+  functions and tests) because the fork's `RadialWheel` drives the wheel, while its `hud_query_base` is
+  used, so the wheel is seen in both camera modes; upstream's translated F10 Controls (`#6309`) are
+  merged, with the fork's auto-center label (its real hold time) and description, and the fork's scope
+  rows return upstream's (screen, log) save pair. The `c04fc84d` re-base dropped two fixes upstream now has (the
   16 GiB Wine alias-pool threshold and `WS_POPUP` borderless, `#4195`) and merged three spots: upstream's
   soft-trigger test beside the fork's mouse tests, the scope zoom after upstream's soft trigger
   (`#5656`) in `mnk_pad`, and the logging commit's `on_wine` re-export, which upstream now makes itself.
@@ -42,7 +48,7 @@
 
 ---
 
-## 2. Fork Commits (on top of `c04fc84d`)
+## 2. Fork Commits (on top of `1543b9a6`)
 
 ### Wine survival fixes (3 here, plus item 19)
 
@@ -94,6 +100,8 @@ every platform, in a form both compilers accept. Fixes 2 and 3 are upstream now 
 9. **`LARP_MOUSE_SMOOTH_MS`** (default `10`, `0` = exact 1:1, up to `200`): count-preserving smoother for
    the direct camera (`MouseSmoother`).
 10. **Weapon wheel:** the mouse is a cursor inside the wheel (`RadialWheel`), centred at each opening.
+    Upstream's own selector (`#3890`, a sensitivity-scaled disc with a 0.35 least push) is removed in
+    the fork so only this one runs; the wheel is read through upstream's `hud_query_base`.
 11. **Vehicle camera auto-center defaults to `auto`** with a 3 s hold
     (`LARP_VEHICLE_AUTO_CENTER_DELAY_MS`, 250–15000), through upstream's `default_vehicle_auto_center`.
 12. **Stuck-button guard** for `#3527`: a button pressed again while the check runs stays held.
@@ -128,6 +136,13 @@ every platform, in a form both compilers accept. Fixes 2 and 3 are upstream now 
     `crowd_density` / `traffic_density`, `LARP_CROWD_DENSITY` / `LARP_TRAFFIC_DENSITY`, 0–150 %, 100 % by
     default) through five detours of the title's density getters. Its draw-distance slider is left out (it
     reworks the settings apply path upstream has changed since). Translations from the PR.
+
+### Added in the `1543b9a6` sync
+
+22. **`feat(settings)` — Smooth keyboard steering row** (F10 → Controls, after Keyboard driving): switches
+    upstream's `smooth_steering` (`#4329`, a 120 ms ramp on A / D at the wheel) at once and saves `1` / `0`
+    to `controls.ini`; upstream reads it only at startup. Off by default, as upstream has it.
+    Test: `the_f10_smooth_steering_row_writes_what_the_parser_reads`.
 
 ---
 
@@ -175,3 +190,5 @@ add it by hand to anything you run directly.
 - **Test side by side before promoting.** The `9b3d8db` sync passed review and tests but played worse
   than the build before it. A new sync replaces the previous build only after an in-game comparison.
 - Take a backup branch first, and leave the existing backup branches alone.
+- Upstream's radial wheel selector (`#3890`) is removed on purpose (item 10); if upstream changes it,
+  remove it again rather than running two selectors.
