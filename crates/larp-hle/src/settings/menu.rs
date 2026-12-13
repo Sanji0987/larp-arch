@@ -867,20 +867,20 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::ScopeZoom => {
             let on = idx != 0;
             mouse::set_scope_wheel_zoom(on).map(|p| {
-                format!(
-                    "Wheel zooms scopes -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                let ui = format!("Wheel zooms scopes -> {} ({file})", control_on_off(idx));
+                let log = format!("Wheel zooms scopes -> {} ({file})", if on { "on" } else { "off" });
+                (ui, log)
             })
         }
         ControlRow::ScopeSensitivity => {
             let mult = SCOPE_SENS_STEPS[idx.min(SCOPE_SENS_STEPS.len() - 1)];
             mouse::set_scope_sensitivity(mult).map(|p| {
-                format!(
+                let log = format!(
                     "Scope sensitivity -> {mult:.2}x ({})",
                     p.file_name().unwrap_or_default().to_string_lossy()
-                )
+                );
+                (log.clone(), log)
             })
         }
         ControlRow::VehicleAutoCenter => {
@@ -890,15 +890,15 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                 _ => mouse::AutoCenterMode::On,
             };
             let shown = match mode {
-                mouse::AutoCenterMode::Off => "menu.choice.off",
-                mouse::AutoCenterMode::Auto => "controls.auto_1_5s",
-                mouse::AutoCenterMode::On => "menu.choice.on",
+                mouse::AutoCenterMode::Off => larp_core::i18n::text("menu.choice.off").to_owned(),
+                mouse::AutoCenterMode::Auto => crate::vehicle::auto_center_auto_label(),
+                mouse::AutoCenterMode::On => larp_core::i18n::text("menu.choice.on").to_owned(),
             };
             mouse::set_vehicle_auto_center_mode(mode).map(|p| {
                 let file = p.file_name().unwrap_or_default().to_string_lossy();
                 let ui = larp_core::i18n::format(
                     "controls.saved.vehicle_auto_center",
-                    &[&larp_core::i18n::text(shown), &file],
+                    &[&shown, &file],
                 );
                 let log = format!("Vehicle auto-center -> {} ({file})", mode.as_str());
                 (ui, log)
