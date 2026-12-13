@@ -132,6 +132,7 @@ enum ControlRow {
     ScopeSensitivity,
     VehicleAutoCenter,
     KeyboardDriving,
+    SmoothSteering,
     Bind(usize),
     ResetDefaults,
 }
@@ -147,6 +148,7 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::ScopeSensitivity,
         ControlRow::VehicleAutoCenter,
         ControlRow::KeyboardDriving,
+        ControlRow::SmoothSteering,
     ];
     for i in 0..mouse::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
@@ -713,6 +715,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::WheelInvert
         | ControlRow::ScopeZoom
         | ControlRow::KeyboardDriving
+        | ControlRow::SmoothSteering
         | ControlRow::ResetDefaults => 2,
         ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
@@ -732,6 +735,7 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
         ControlRow::InvertY => usize::from(mouse::look_invert_y()),
         ControlRow::WheelInvert => usize::from(mouse::wheel_invert()),
         ControlRow::ScopeZoom => usize::from(mouse::scope_wheel_zoom()),
+        ControlRow::SmoothSteering => usize::from(mouse::smooth_steering()),
         ControlRow::ScopeSensitivity => nearest_scope_sens_idx(mouse::scope_sensitivity()),
         ControlRow::VehicleAutoCenter => match mouse::vehicle_auto_center_mode() {
             mouse::AutoCenterMode::Off => 0,
@@ -767,7 +771,8 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
         | ControlRow::InvertY
         | ControlRow::WheelInvert
         | ControlRow::KeyboardDriving
-        | ControlRow::ScopeZoom => {
+        | ControlRow::ScopeZoom
+        | ControlRow::SmoothSteering => {
             control_on_off(idx).to_owned()
         }
         ControlRow::VehicleAutoCenter => match idx {
@@ -870,6 +875,15 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                 let file = p.file_name().unwrap_or_default().to_string_lossy();
                 let ui = format!("Wheel zooms scopes -> {} ({file})", control_on_off(idx));
                 let log = format!("Wheel zooms scopes -> {} ({file})", if on { "on" } else { "off" });
+                (ui, log)
+            })
+        }
+        ControlRow::SmoothSteering => {
+            let on = idx != 0;
+            mouse::set_smooth_steering(on).map(|p| {
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                let ui = format!("Smooth keyboard steering -> {} ({file})", control_on_off(idx));
+                let log = format!("Smooth keyboard steering -> {} ({file})", if on { "on" } else { "off" });
                 (ui, log)
             })
         }
@@ -1209,13 +1223,13 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
         ControlRow::ScopeZoom => (
             "Wheel zooms scopes",
             on_off(mouse::scope_wheel_zoom()),
-            "now",
+            "menu.when.now",
             "Aiming through a sniper or marksman scope: wheel up zooms in, wheel down zooms out.",
         ),
         ControlRow::ScopeSensitivity => (
             "Scope sensitivity",
             format!("{:.2}x", mouse::scope_sensitivity()),
-            "now",
+            "menu.when.now",
             "Sniper and marksman scopes only. Higher zoom is already slower; this scales every zoom level.",
         ),
         ControlRow::VehicleAutoCenter => (
@@ -1237,6 +1251,12 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             on_off(mouse::keyboard_driving_wanted()),
             "menu.when.now",
             text("controls.about.keyboard_driving"),
+        ),
+        ControlRow::SmoothSteering => (
+            "Smooth keyboard steering",
+            on_off(mouse::smooth_steering()),
+            "menu.when.now",
+            "Driving with the keyboard: A / D ease in over 120 ms like an analog stick instead of jumping to full lock, and let go faster. Needs keyboard driving.",
         ),
         ControlRow::Bind(i) => {
             let m = mouse::CONTROLS[i];
