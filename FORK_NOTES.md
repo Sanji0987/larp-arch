@@ -11,12 +11,20 @@
 
 - **Upstream:** `upstream`. Development and review happen on `the upstream repository`;
   `the upstream repository` mirrors the same `main`.
-- **Upstream base:** `main` at `1543b9a6` (2026-12-13; the previous bases were `c04fc84d`, `2447376` and
-  `9344c6e`).
-- **Fork delta:** a short stack of commits on top of that base (`git log --oneline 1543b9a6..HEAD`):
-  three Wine survival fixes, one release-telemetry commit, the fork's mouse & keyboard commits, five
+- **Upstream base:** `main` at `86f734ef` (2026-12-14, after the `v1.4-rc.1` tag; the previous bases were
+  `1543b9a6`, `c04fc84d`, `2447376` and `9344c6e`).
+- **Fork delta:** a short stack of commits on top of that base (`git log --oneline 86f734ef..HEAD`):
+  two Wine survival fixes, one release-telemetry commit, the fork's mouse & keyboard commits, four
   upstream PRs carried until upstream merges them, the depth of field row, `#2563`'s density sliders, and
-  a Smooth keyboard steering row, and tooling/docs. Section 2 lists them. The `1543b9a6` re-base kept the
+  a Smooth keyboard steering row, and tooling/docs. Section 2 lists them. The `86f734ef` re-base dropped
+  two items upstream now has: the RT helper shaders' `StructuredBuffer<uint>` (merged as `#6041`, item 1)
+  and `#4872`'s mouse retake with both of its follow-ups (merged as `#6492`, item 14). It kept upstream's
+  new boat seat test beside the fork's auto-center test, put the density sliders beside upstream's new
+  Draw distance scale row (`#6574`, `Target::DrawScale`; the three rows are independent), kept upstream's
+  reworded Russian strings (`#6536`) with the fork's keys added in sorted order, and kept upstream's
+  `LARP_SKIP_INTRO` row (now any switch word) with `LARP_TURN_LIMIT` after `LARP_SKIP_BINK`. Upstream's
+  Windows cache default moves to `<game folder>.larp-cache` only when `LARP_GAME_DIR` is set; without it the
+  cache stays in `%LOCALAPPDATA%\larp\cache`. The `1543b9a6` re-base kept the
   fork's input over upstream's: upstream's radial wheel selector (`#3890`) is taken out (its statics,
   functions and tests) because the fork's `RadialWheel` drives the wheel, while its `hud_query_base` is
   used, so the wheel is seen in both camera modes; upstream's translated F10 Controls (`#6309`) are
@@ -48,15 +56,15 @@
 
 ---
 
-## 2. Fork Commits (on top of `1543b9a6`)
+## 2. Fork Commits (on top of `86f734ef`)
 
-### Wine survival fixes (3 here, plus item 19)
+### Wine survival fixes (1 here, plus item 19)
 
 Each is a single, self-contained commit with its own unit test. Fix 4 is gated on `on_wine()`, so
 native Windows behaviour is unchanged (`CONTRIBUTING.md` Rule 2); fixes 1 and 19 change shader source on
-every platform, in a form both compilers accept. Fixes 2 and 3 are upstream now and were dropped.
+every platform, in a form both compilers accept. Fixes 1, 2 and 3 are upstream now and were dropped.
 
-1. **`fix(gpu/rt)` — Wine-native RT helper shaders** (`crates/larp-gpu/src/rt.rs`).
+1. *(dropped in the `86f734ef` re-base: upstream `#6041`)* **`fix(gpu/rt)` — Wine-native RT helper shaders** (`crates/larp-gpu/src/rt.rs`).
    `DECODE`, `POSITIONS`, `INSTANCES` and `TRIANGLES` use `StructuredBuffer<uint>` /
    `RWStructuredBuffer<uint>` instead of byte-address buffers, so Wine's builtin `d3dcompiler_47.dll`
    compiles them without a winetricks override (`COPY` was converted upstream). Upstream's bounds checks
@@ -110,7 +118,8 @@ every platform, in a form both compilers accept. Fixes 2 and 3 are upstream now 
 
 13. **`#3362`** — takes out the title's limit on the camera's turn between frames (about 330°/s), so fast
     mouse turns are not clipped and DLSS / frame generation get true motion. `LARP_TURN_LIMIT=1` keeps it.
-14. **`#4872`** — takes the mouse back after the map, F10 or a focus loss without needing a mouse move.
+14. *(dropped in the `86f734ef` re-base: upstream `#6492`, with the foreground guard and the race test)*
+    **`#4872`** — takes the mouse back after the map, F10 or a focus loss without needing a mouse move.
 15. **`#3527`** (first commit) — lets go of mouse buttons whose up message the window never got.
 16. **`#3931`** — the mouse wheel zooms sniper and marksman scopes (D-pad Up / Down, one press a notch, at
     most 3 waiting); `scroll_scope_zoom` in `controls.ini` / F10. Re-fitted to upstream's wheel code: through
@@ -134,8 +143,8 @@ every platform, in a form both compilers accept. Fixes 2 and 3 are upstream now 
     camera sets itself stay. Not yet watched in game.
 21. **`#2563`** (crowd and traffic only) — live crowd and traffic density sliders (F10 → Performance,
     `crowd_density` / `traffic_density`, `LARP_CROWD_DENSITY` / `LARP_TRAFFIC_DENSITY`, 0–150 %, 100 % by
-    default) through five detours of the title's density getters. Its draw-distance slider is left out (it
-    reworks the settings apply path upstream has changed since). Translations from the PR.
+    default) through five detours of the title's density getters. Its draw-distance slider is left out;
+    upstream has its own now (`#6574`, Draw distance scale, beside these rows). Translations from the PR.
 
 ### Added in the `1543b9a6` sync
 

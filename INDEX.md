@@ -11,11 +11,12 @@
 
 ## Base
 
-Upstream `upstream` `main` at `1543b9a6` (2026-12-13), plus three Wine survival fixes (RT helper
-shaders, log files, the menu blend pass), one release-telemetry commit, the fork's mouse & keyboard
-commits, five upstream PRs carried until they merge (`#3362`, `#4872`, `#3527`, `#3931`, `#3932`), a
-depth of field row, `#2563`'s crowd and traffic sliders, and CachyOS build tooling. Zero another fork
-cross-ports. The alias-pool threshold and `WS_POPUP` fixes are upstream now and were dropped.
+Upstream `upstream` `main` at `86f734ef` (2026-12-14), plus two Wine survival fixes (log files,
+the menu blend pass), one release-telemetry commit, the fork's mouse & keyboard commits, four upstream
+PRs carried until they merge (`#3362`, `#3527`, `#3931`, `#3932`), a depth of field row, `#2563`'s crowd
+and traffic sliders, a Smooth keyboard steering row, and CachyOS build tooling. Zero another fork cross-ports.
+The alias-pool threshold, `WS_POPUP`, the RT helper shaders (`#6041`) and `#4872` (`#6492`) are upstream
+now and were dropped.
 
 ## Files the Fork Touches (everything else is upstream, byte for byte)
 
@@ -48,12 +49,11 @@ cnf-cachyos/
     │   ├── settings/menu.rs                      # F10 label shows the auto hold; scope rows (#3931/#3932); Smooth keyboard steering row
     │   ├── settings/extra.rs                     # Scope rows on upstream's settings stores (#3931/#3932)
     │   ├── settings/share.rs, settings/look.rs   # Scope settings in the shared settings file and look rows (#3931/#3932)
-    │   ├── modules/gameinput.rs                  # Mouse retake after map / F10 / focus loss (#4872)
-    │   ├── modules/gameinput/mouse.rs            # Wine cursor clip, mouse routing, wheel cursor (upstream #3890 selector removed), smooth steering setter, retake (#4872), stuck buttons (#3527), scope zoom + speed (#3931/#3932)
+    │   ├── modules/gameinput.rs                  # Declares the scope zoom module (#3931)
+    │   ├── modules/gameinput/mouse.rs            # Wine cursor clip, mouse routing, wheel cursor (upstream #3890 selector removed), smooth steering setter, stuck buttons (#3527), scope zoom + speed (#3931/#3932)
     │   └── modules/gameinput/scopezoom.rs        # Scope zoom queue (#3931)
     └── larp-gpu/src/
         ├── lib.rs                                # Re-exports set_stall_log_dir
-        ├── rt.rs                                 # StructuredBuffer<uint> RT helper shaders + D3DCompile test
         ├── overlay.rs                            # Menu blend pass Wine's compiler builds + D3DCompile test
         ├── stall.rs                              # stalls.log falls back to the data directory
         ├── hostmem.rs                            # Memory-account line at info every 30 s
@@ -65,6 +65,6 @@ cnf-cachyos/
 To see the exact delta at any time:
 
 ```sh
-git log --oneline 1543b9a6..HEAD
-git diff --stat 1543b9a6 HEAD
+git log --oneline 86f734ef..HEAD
+git diff --stat 86f734ef HEAD
 ```
