@@ -108,12 +108,12 @@ fn unpack_motion(v: u64) -> (i32, i32) {
 /// Adds one raw packet's axes to the pending motion. The CAS loop
 /// recomputes both lanes per retry, so a carry out of the low half can
 /// never leak into dy, as a plain packed `fetch_add` could.
-fn add_raw_motion(dx: i32, dy: i32) {
+pub(crate) fn add_packet(pending: &AtomicU64, dx: i32, dy: i32) {
     loop {
-        let cur = RAW_MOTION.load(Ordering::Relaxed);
+        let cur = pending.load(Ordering::Relaxed);
         let (x, y) = unpack_motion(cur);
         let next = pack_motion(x.wrapping_add(dx), y.wrapping_add(dy));
-        if RAW_MOTION
+        if pending
             .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
@@ -123,8 +123,16 @@ fn add_raw_motion(dx: i32, dy: i32) {
 }
 
 /// Takes the pending motion, both axes in one swap.
+pub(crate) fn take_packets(pending: &AtomicU64) -> (i32, i32) {
+    unpack_motion(pending.swap(0, Ordering::Relaxed))
+}
+
+fn add_raw_motion(dx: i32, dy: i32) {
+    add_packet(&RAW_MOTION, dx, dy);
+}
+
 fn take_raw_motion() -> (i32, i32) {
-    unpack_motion(RAW_MOTION.swap(0, Ordering::Relaxed))
+    take_packets(&RAW_MOTION)
 }
 
 /// The pending motion, without taking it.

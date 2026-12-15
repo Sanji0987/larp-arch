@@ -29,7 +29,7 @@
 //! camera ([`refresh_hud_state_cache`]).
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -58,7 +58,7 @@ const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently
-/// ([`camera_live`]). Not a bound on the motion handed over: see [`take_motion_at`].
+/// ([`camera_live`]). Not a bound on the motion handed over: see [`take_motion`].
 const LIVE_US: u64 = 100_000;
 /// The longest `LARP_MOUSE_SMOOTH_MS` taken.
 const MAX_MOUSE_SMOOTH_MS: f32 = 200.0;
@@ -83,15 +83,51 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-/// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, f32, f32)> = Mutex::new((0, 0, 0.0, 0.0));
-/// What [`MouseSmoother`] still owes the camera (`LARP_MOUSE_SMOOTH_MS` > 0 only).
-static SMOOTHER: Mutex<MouseSmoother> = Mutex::new(MouseSmoother { rem_x: 0.0, rem_y: 0.0, last_us: 0 });
+/// The direct camera drains its own copy of each whole input packet.
+static CAMERA: LazyLock<CameraMotion> = LazyLock::new(CameraMotion::default);
+
+#[derive(Default)]
+struct CameraMotion {
+    pending: AtomicU64,
+    state: Mutex<CameraState>,
+}
+
+#[derive(Default)]
+struct CameraState {
+    last: Option<(usize, u64, f32, f32)>,
+    smoother: MouseSmoother,
+}
+
+impl CameraMotion {
+    fn add(&self, dx: i32, dy: i32) {
+        mouse::add_packet(&self.pending, dx, dy);
+    }
+
+    fn clear(&self) {
+        // Serialize with the camera drain so a hand-out that started before
+        // the clear cannot refill the blend cache after it.
+        let mut state = lock(&self.state);
+        self.pending.store(0, Ordering::Relaxed);
+        state.last = None;
+        state.smoother.reset();
+    }
+
+    fn take(&self, block: usize, now_us: u64, smooth_ms: f32) -> (f32, f32) {
+        let mut state = lock(&self.state);
+        if let Some((last_block, last_us, x, y)) = state.last
+            && block != last_block && last_block != 0 && now_us.saturating_sub(last_us) < BLEND_US
+        {
+            return (x, y);
+        }
+        let (dx, dy) = mouse::take_packets(&self.pending);
+        let (x, y) = state.smoother.step(dx, dy, now_us, smooth_ms);
+        state.last = Some((block, now_us, x, y));
+        (x, y)
+    }
+}
+
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -294,8 +330,7 @@ fn cached_radial_wheel_active() -> bool {
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        CAMERA.add(dx, dy);
     }
 }
 
@@ -303,11 +338,7 @@ pub fn add_motion(dx: i32, dy: i32) {
 /// opened or closed, the mouse went to a stick, the title paused and stopped
 /// asking), with what the smoother still owed.
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
-    if *MOUSE_SMOOTH_MS > 0.0 {
-        lock(&SMOOTHER).reset();
-    }
+    CAMERA.clear();
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -326,30 +357,9 @@ pub fn camera_live() -> bool {
 fn take_motion(block: usize) -> (f32, f32) {
     let now = now_us();
     LAST_LOOK_US.store(now, Ordering::Relaxed);
-    take_motion_at(block, now, *MOUSE_SMOOTH_MS)
-}
-
-/// [`take_motion`] at `now_us`, smoothed over `smooth_ms` (0.0: exact 1:1).
-///
-/// However long ago the camera last asked, all the motion since is handed
-/// over: a frame of 100 ms or more (a pipeline being made, a streaming hitch)
-/// used to lose what the mouse did during it, and the view fell behind the
-/// hand. What must not reach the camera is dropped where it arises instead
-/// ([`clear_motion`]: the mouse let go, the wheel, a stick, a pause the
-/// title no longer asks for the camera in).
-fn take_motion_at(block: usize, now_us: u64, smooth_ms: f32) -> (f32, f32) {
-    let mut latch = lock(&BLEND_LATCH);
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != last_block && last_block != 0 && now_us.saturating_sub(last_us) < BLEND_US {
-        return (last_dx, last_dy);
-    }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    // Unsmoothed (`LARP_MOUSE_SMOOTH_MS=0`) takes no second lock on the camera's thread.
-    let (dx, dy) =
-        if smooth_ms > 0.0 { lock(&SMOOTHER).step(dx, dy, now_us, smooth_ms) } else { (dx as f32, dy as f32) };
-    *latch = (block, now_us, dx, dy);
-    (dx, dy)
+    // Keep all accumulated motion even after a long frame. Capture and
+    // routing changes discard their own motion through clear_motion.
+    CAMERA.take(block, now, *MOUSE_SMOOTH_MS)
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -594,61 +604,76 @@ mod tests {
 
     static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
 
-    /// The hand-out's statics are the process's: the tests that use them run one at a time.
-    static MOTION: Mutex<()> = Mutex::new(());
-
-    fn give(dx: i32, dy: i32) {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
-    }
-
-    fn start_over() {
-        CAM_DX.store(0, Ordering::Relaxed);
-        CAM_DY.store(0, Ordering::Relaxed);
-        *lock(&BLEND_LATCH) = (0, 0, 0.0, 0.0);
-        lock(&SMOOTHER).reset();
-    }
-
     #[test]
     fn motion_gathered_over_a_long_frame_is_handed_over_whole() {
-        let _one = lock(&MOTION);
-        start_over();
-        give(3, -2);
-        assert_eq!(take_motion_at(0x1000, 1_000_000, 0.0), (3.0, -2.0));
+        let camera = CameraMotion::default();
+        camera.add(3, -2);
+        assert_eq!(camera.take(0x1000, 1_000_000, 0.0), (3.0, -2.0));
         // A hitch of half a second, far past the old 100 ms: nothing is lost.
-        give(40, 25);
-        give(10, 5);
-        assert_eq!(take_motion_at(0x1000, 1_500_000, 0.0), (50.0, 30.0));
+        camera.add(40, 25);
+        camera.add(10, 5);
+        assert_eq!(camera.take(0x1000, 1_500_000, 0.0), (50.0, 30.0));
         // The very first call ever hands over what waits as well.
-        start_over();
-        give(7, 7);
-        assert_eq!(take_motion_at(0x1000, 5_000_000, 0.0), (7.0, 7.0));
+        camera.clear();
+        camera.add(7, 7);
+        assert_eq!(camera.take(0x1000, 5_000_000, 0.0), (7.0, 7.0));
         // And what was handed over is gone.
-        assert_eq!(take_motion_at(0x1000, 5_016_000, 0.0), (0.0, 0.0));
+        assert_eq!(camera.take(0x1000, 5_016_000, 0.0), (0.0, 0.0));
     }
 
     #[test]
     fn a_second_camera_within_the_blend_window_gets_the_same_motion() {
-        let _one = lock(&MOTION);
-        start_over();
-        give(12, -4);
-        assert_eq!(take_motion_at(0x1000, 2_000_000, 0.0), (12.0, -4.0));
+        let camera = CameraMotion::default();
+        camera.add(12, -4);
+        assert_eq!(camera.take(0x1000, 2_000_000, 0.0), (12.0, -4.0));
         // Another block inside 1,500 us: the same, and new motion waits.
-        give(100, 100);
-        assert_eq!(take_motion_at(0x2000, 2_000_900, 0.0), (12.0, -4.0));
+        camera.add(100, 100);
+        assert_eq!(camera.take(0x2000, 2_000_900, 0.0), (12.0, -4.0));
         // Past the window the other block takes what waits.
-        assert_eq!(take_motion_at(0x2000, 2_002_000, 0.0), (100.0, 100.0));
-        start_over();
+        assert_eq!(camera.take(0x2000, 2_002_000, 0.0), (100.0, 100.0));
     }
 
     #[test]
     fn cleared_motion_does_not_reach_the_camera() {
-        let _one = lock(&MOTION);
-        start_over();
-        give(500, 500);
-        clear_motion();
-        assert_eq!(take_motion_at(0x1000, 3_000_000, 0.0), (0.0, 0.0));
-        start_over();
+        let camera = CameraMotion::default();
+        camera.add(500, 500);
+        camera.clear();
+        assert_eq!(camera.take(0x1000, 3_000_000, 0.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn clearing_between_cameras_discards_the_previous_sample_and_tail() {
+        for smooth in [0.0, 10.0] {
+            let camera = CameraMotion::default();
+            camera.add(12, -4);
+            assert_ne!(camera.take(1, 10_000, smooth), (0.0, 0.0));
+            camera.clear();
+            assert_eq!(camera.take(2, 10_900, smooth), (0.0, 0.0));
+            camera.add(7, -3);
+            assert_eq!(camera.take(2, 20_000, 0.0), (7.0, -3.0));
+        }
+    }
+
+    #[test]
+    fn each_camera_sample_keeps_the_axes_of_a_packet_together() {
+        let camera = CameraMotion::default();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for _ in 0..4096 {
+                    camera.add(1, -1);
+                }
+            });
+            let mut total = 0.0;
+            while !writer.is_finished() {
+                let (x, y) = camera.take(1, 5000, 0.0);
+                assert_eq!(x, -y);
+                total += x;
+            }
+            writer.join().unwrap();
+            let (x, y) = camera.take(1, 6000, 0.0);
+            assert_eq!(x, -y);
+            assert_eq!(total + x, 4096.0);
+        });
     }
 
     #[test]
