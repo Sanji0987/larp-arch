@@ -59,6 +59,7 @@ cnf-cachyos/
         ├── hostmem.rs                            # Memory-account line at info every 30 s
         └── pipeline/
             ├── blobs.rs                          # Refused blob at warn, counts line at info, pub(crate) say()
+            ├── manifest.rs                       # Runtime-only options and warm manifest identity logging (item 23)
             └── make.rs                           # Wait-episode and "all made" lines at info, blob counts on queue drain
 ```
 

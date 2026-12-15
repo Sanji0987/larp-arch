@@ -42,8 +42,8 @@
   (`#5656`) in `mnk_pad`, and the logging commit's `on_wine` re-export, which upstream now makes itself.
   The `9344c6e` re-base had put the turn-limit test beside upstream's render-phase test and `#4872`'s
   focus retake beside upstream's pad map-cursor ownership (`#4276`; its tests use `INPUT_TEST_LOCK`).
-- **Zero another fork cross-ports.** Nothing is ported from another fork or any other fork. These come straight from
-  upstream and must not be re-applied here:
+- **No another fork cross-ports.** Item 23 adapts a vodka idea. The following changes already came
+  from upstream and should be skipped during a sync.
   - Classic PC as the default controls profile (`#2471`) and the direct 1:1 mouse camera (`1cb294f`).
   - Pipeline warm manifest, seeded catalog index, cached root signatures, worker boosts (`#2007`).
   - `Tab + Q` = `LB + RB` at the wheel (upstream's `lb_key_held`); the fork's own version was dropped.
