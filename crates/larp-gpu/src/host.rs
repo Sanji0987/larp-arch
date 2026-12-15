@@ -9423,23 +9423,31 @@ impl RefreshIndex<crate::shadow::Shadow> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RefreshMode {
     Off,
     On,
     Alternate,
 }
 
+/// `LARP_OPT_REFRESH_SPANS`: `ab` alternates, an on word indexes, an off word
+/// keeps the separate scan. Unset, empty or not a switch word keeps the
+/// default `ab`, which is what `larp_core::switch` warns for such a value.
+fn parse_refresh_mode(value: Option<&std::ffi::OsStr>) -> RefreshMode {
+    if value.is_some_and(|v| larp_core::switch::match_word(&v.to_string_lossy(), &["ab"]).is_some()) {
+        return RefreshMode::Alternate;
+    }
+    match larp_core::switch::asked_in("LARP_OPT_REFRESH_SPANS", value) {
+        Some(true) => RefreshMode::On,
+        Some(false) => RefreshMode::Off,
+        None => RefreshMode::Alternate,
+    }
+}
+
 fn refresh_mode() -> RefreshMode {
     static MODE: OnceLock<RefreshMode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let name = "LARP_OPT_REFRESH_SPANS";
-        let mode = match std::env::var_os(name) {
-            None => RefreshMode::Alternate,
-            Some(value) if larp_core::switch::match_word(&value.to_string_lossy(), &["ab"]).is_some() => RefreshMode::Alternate,
-            Some(value) if larp_core::switch::asked_in(name, Some(&value)) == Some(true) => RefreshMode::On,
-            _ => RefreshMode::Off,
-        };
+        let mode = parse_refresh_mode(std::env::var_os("LARP_OPT_REFRESH_SPANS").as_deref());
         tracing::info!(?mode, "submission: refresh span indexing (LARP_OPT_REFRESH_SPANS)");
         mode
     })
@@ -9466,6 +9474,26 @@ static REFRESH_TOTALS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::a
 mod refresh_index_tests {
     use super::RefreshIndex;
     use std::sync::Arc;
+
+    /// A value the switch reader warns about keeps the default `ab`, as the
+    /// warning says; only an off word takes the separate scan.
+    #[test]
+    fn refresh_mode_takes_ab_for_unset_empty_and_unknown_values() {
+        use super::{RefreshMode, parse_refresh_mode};
+        for (value, mode) in [
+            (None, RefreshMode::Alternate),
+            (Some("ab"), RefreshMode::Alternate),
+            (Some(" AB "), RefreshMode::Alternate),
+            (Some("1"), RefreshMode::On),
+            (Some("on"), RefreshMode::On),
+            (Some("0"), RefreshMode::Off),
+            (Some("off"), RefreshMode::Off),
+            (Some(""), RefreshMode::Alternate),
+            (Some("maybe"), RefreshMode::Alternate),
+        ] {
+            assert_eq!(parse_refresh_mode(value.map(std::ffi::OsStr::new)), mode, "{value:?}");
+        }
+    }
 
     #[test]
     fn repeated_views_keep_the_first_order_and_separate_equal_owners() {
