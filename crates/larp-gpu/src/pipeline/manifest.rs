@@ -132,6 +132,31 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
     "LARP_SMOOTH_STEERING",
+    // The rest of the input knobs, read only in `larp_hle` (`gameinput`,
+    // `mousehook`, `vehicle`, `settings::look`): the mouse sensitivities,
+    // the inverted look, the mouse smoother, the auto-center hold and the
+    // DualSense touchpad and trigger rumble.
+    "LARP_MOUSE_SENS",
+    "LARP_MOUSE_CAMERA_SENS",
+    "LARP_MOUSE_INVERT_Y",
+    "LARP_MOUSE_SMOOTH_MS",
+    "LARP_VEHICLE_AUTO_CENTER_DELAY_MS",
+    "LARP_DS_TOUCHPAD",
+    "LARP_DS_TRIGGER_RUMBLE",
+    // Values the layer writes into title memory, never into a pipeline: the
+    // camera's turn limit (`hooks`), the crowd and traffic density
+    // (`settings`) and the weather fix (`weather`).
+    "LARP_TURN_LIMIT",
+    "LARP_CROWD_DENSITY",
+    "LARP_TRAFFIC_DENSITY",
+    "LARP_WEATHER_FIX",
+    // Pacing, presentation and the upscaler's model: the title's frame-rate
+    // cap (`settings`), the swap chain's tearing flag (`host`) and the DLSS
+    // preset handed to NGX at its start (`dlss`). Changing the cap in F10
+    // threw the warm manifest away (the idea of vodka #1873).
+    "LARP_FRAME_RATE",
+    "LARP_NO_TEARING",
+    "LARP_DLSS_PRESET",
     // The view-age switch (`texevents`): whether a streamed texture's view
     // is made ahead and its slot held, or the young ones only counted. It
     // is read at record time and reaches no pipeline's description, so an
@@ -323,6 +348,13 @@ pub(crate) fn load() {
     };
     let began = std::time::Instant::now();
     let identity = identity_now(dir);
+    // Names only: some values are paths.
+    let (followed, left_out) = identity_env_names(std::env::vars_os());
+    tracing::info!(
+        follows = %names_or_none(&followed),
+        leaves_out = %names_or_none(&left_out),
+        "pipeline warm manifest: the variables set that its identity follows (a change of one starts it anew) and the runtime-only ones it leaves out"
+    );
     let path = dir.join(FILE);
     let (entries, facts, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode_full(&bytes, &identity) {
@@ -1099,6 +1131,31 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
     env
 }
 
+/// The names of the `LARP_` and `VKD3D_` variables set in `vars`, sorted:
+/// those the identity follows ([`affects_blobs`]: in [`blob_env`] or the
+/// translation digest) and those it leaves out (runtime-only, places).
+fn identity_env_names(vars: impl Iterator<Item = (OsString, OsString)>) -> (Vec<String>, Vec<String>) {
+    let (mut followed, mut left_out) = (Vec::new(), Vec::new());
+    for (key, _) in vars {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if !(name.starts_with("LARP_") || name.starts_with("VKD3D_")) {
+            continue;
+        }
+        if affects_blobs(&key) {
+            followed.push(name);
+        } else {
+            left_out.push(name);
+        }
+    }
+    followed.sort();
+    left_out.sort();
+    (followed, left_out)
+}
+
+fn names_or_none(names: &[String]) -> String {
+    if names.is_empty() { "none".to_owned() } else { names.join(",") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1327,6 +1384,60 @@ mod tests {
             [("LARP_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
         ));
         assert!(decode(&bytes, &changed.identity()).is_none());
+    }
+
+    /// The frame-rate cap, the rest of the mouse and pad knobs, the values
+    /// written into title memory (turn limit, densities, weather fix), the
+    /// tearing flag and the DLSS preset keep the warm manifest.
+    #[test]
+    fn pacing_input_and_title_memory_knobs_keep_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
+        for (key, value) in [
+            ("LARP_FRAME_RATE", "60"),
+            ("LARP_FRAME_RATE", "30"),
+            ("LARP_NO_TEARING", "1"),
+            ("LARP_DLSS_PRESET", "K"),
+            ("LARP_MOUSE_SENS", "1.5"),
+            ("LARP_MOUSE_CAMERA_SENS", "0.8"),
+            ("LARP_MOUSE_INVERT_Y", "1"),
+            ("LARP_MOUSE_SMOOTH_MS", "0"),
+            ("LARP_VEHICLE_AUTO_CENTER_DELAY_MS", "3000"),
+            ("LARP_DS_TOUCHPAD", "0"),
+            ("LARP_DS_TRIGGER_RUMBLE", "0"),
+            ("LARP_TURN_LIMIT", "0"),
+            ("LARP_CROWD_DENSITY", "50"),
+            ("LARP_TRAFFIC_DENSITY", "150"),
+            ("LARP_WEATHER_FIX", "1"),
+        ] {
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+            let mut recording = base.clone();
+            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        }
+    }
+
+    /// The startup line names the variables set on each side, sorted, and
+    /// nothing outside `LARP_` / `VKD3D_`.
+    #[test]
+    fn identity_env_names_split_followed_from_left_out() {
+        let vars = [
+            ("LARP_KEPT_MIPS_MB", "2560"),
+            ("VKD3D_CONFIG", "dxr"),
+            ("LARP_FRAME_RATE", "60"),
+            ("LARP_SHADER_REPLACE", "1"),
+            ("LARP_DLSS_PATH", "C:\\dlss"),
+            ("PATH", "C:\\Windows"),
+            ("larp_mouse_smooth_ms", "0"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let (followed, left_out) = identity_env_names(vars);
+        assert_eq!(followed, ["LARP_SHADER_REPLACE", "VKD3D_CONFIG"]);
+        assert_eq!(left_out, ["LARP_DLSS_PATH", "LARP_FRAME_RATE", "LARP_KEPT_MIPS_MB", "LARP_MOUSE_SMOOTH_MS"]);
+        assert_eq!(names_or_none(&[]), "none");
     }
 
     /// The settings menu's start options (the values `larp run` sets from
