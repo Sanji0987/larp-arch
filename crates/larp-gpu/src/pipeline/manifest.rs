@@ -199,6 +199,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Host-runtime fast-path optimizations and fence-wait detours (`perf_flags`):
     // they alter host list scheduling, view mirroring, copy batching and heap
     // table lookup caching, never a pipeline's description or translation.
+    "LARP_OPT_REFRESH_SPANS",
     "LARP_OPT_COPY_BATCH",
     "LARP_OPT_VIEW_MIRROR",
     "LARP_OPT_LIST_REUSE",
@@ -1291,6 +1292,10 @@ mod tests {
             ("LARP_COPY_MEMO", "1"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "0"),
             ("LARP_OPT_SKIP_UNTOUCHED_LISTS", "1"),
+            ("LARP_OPT_REFRESH_SPANS", "0"),
+            ("LARP_OPT_REFRESH_SPANS", "1"),
+            ("LARP_OPT_REFRESH_SPANS", "ab"),
+            ("LARP_LOG_QUEUE_CLOCK", "0"),
             ("LARP_OPT_COPY_BATCH", "0"),
             ("Larp_Opt_Copy_Batch", "1"),
             ("LARP_OPT_VIEW_MIRROR", "0"),
