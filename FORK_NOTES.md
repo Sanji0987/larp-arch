@@ -11,12 +11,19 @@
 
 - **Upstream:** `upstream`. Development and review happen on `the upstream repository`;
   `the upstream repository` mirrors the same `main`.
-- **Upstream base:** `main` at `86f734ef` (2026-12-14, after the `v1.4-rc.1` tag; the previous bases were
-  `1543b9a6`, `c04fc84d`, `2447376` and `9344c6e`).
-- **Fork delta:** a short stack of commits on top of that base (`git log --oneline 86f734ef..HEAD`):
+- **Upstream base:** `main` at `07e095bb` (2026-12-15; the previous bases were `86f734ef` (after the
+  `v1.4-rc.1` tag), `1543b9a6`, `c04fc84d`, `2447376` and `9344c6e`).
+- **Fork delta:** a short stack of commits on top of that base (`git log --oneline 07e095bb..HEAD`):
   two Wine survival fixes, one release-telemetry commit, the fork's mouse & keyboard commits, four
   upstream PRs carried until upstream merges them, the depth of field row, `#2563`'s density sliders, and
-  a Smooth keyboard steering row, and tooling/docs. Section 2 lists them. The `86f734ef` re-base dropped
+  a Smooth keyboard steering row, and tooling/docs. Section 2 lists them. The `07e095bb` re-base merged
+  upstream's pause / shop menu probe (`#6718`: `HudMenuState`, `refresh_hud_state_cache`, the vehicle keys
+  yield in those menus, and `Q` held for the radio stays D-pad Left across `Tab`) with the fork's motion
+  drop: `refresh_hud_state_cache` also drops the camera motion gathered while the menu state is `Open` or
+  `Unknown` and the title no longer asks for the camera (the fork's `hud_state` and
+  `refresh_radial_wheel_cache` are gone; `Unavailable`, no hook, is not a pause). It kept both sets of new
+  statics in `mouse.rs` (upstream's radio latch, the fork's scope zoom) and upstream's reworded docs rows
+  with the fork's auto-center and density rows. The `86f734ef` re-base dropped
   two items upstream now has: the RT helper shaders' `StructuredBuffer<uint>` (merged as `#6041`, item 1)
   and `#4872`'s mouse retake with both of its follow-ups (merged as `#6492`, item 14). It kept upstream's
   new boat seat test beside the fork's auto-center test, put the density sliders beside upstream's new
@@ -56,7 +63,7 @@
 
 ---
 
-## 2. Fork Commits (on top of `86f734ef`)
+## 2. Fork Commits (on top of `07e095bb`)
 
 ### Wine survival fixes (1 here, plus item 19)
 
