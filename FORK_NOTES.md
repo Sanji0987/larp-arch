@@ -173,6 +173,20 @@ every platform, in a form both compilers accept. Fixes 1, 2 and 3 are upstream n
     Tests: `pacing_input_and_title_memory_knobs_keep_the_warm_manifest`,
     `identity_env_names_split_followed_from_left_out`.
 
+### Added on the `76a835b5` base (from larp-vk, `github.com/NateWeav/larp-vk`)
+
+24. **`fix(gpu)` — one heap of placed buffers made at a time** (`heaps.rs`, `LARP_HEAP_ONE_MAKER`, on;
+    runtime-only in the warm manifest): a take short of room while another thread makes that kind's 128 MiB
+    heap waits for it and takes its piece from it, instead of every DirectStorage worker at a scene change
+    making a heap of its own. Re-written on upstream's growth cooldown (`#4620`): `Pool::request_as`,
+    `claim` (the wait loop), `Making` (clears and wakes on every way out). An info line says the switch at
+    the first placed buffer; the session watch line counts heaps made, takes that waited, and of those
+    served. Idea: larp-vk `fb7d9710`. Tests: `with_one_maker_a_take_short_of_room_waits_while_the_kind_is_being_made`,
+    `takes_short_of_room_at_once_make_only_the_heaps_their_pieces_fill`.
+25. **Two log lines from larp-vk, author kept:** the 5-s present-interval line ends with `over 50 ms N, over
+    100 ms N` (`332ca42f`, after upstream's `total interval`, which the frame-report tools search for), and
+    the in-play pipeline-wait line says `making_ms` (`e8449c06`; `-1` when no thread had begun it).
+
 ---
 
 ## 3. Building & Testing on CachyOS / Arch Linux
