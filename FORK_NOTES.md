@@ -160,6 +160,17 @@ every platform, in a form both compilers accept. Fixes 1, 2 and 3 are upstream n
     to `controls.ini`; upstream reads it only at startup. Off by default, as upstream has it.
     Test: `the_f10_smooth_steering_row_writes_what_the_parser_reads`.
 
+### Added on the `07e095bb` base
+
+23. **`fix(gpu/pipeline)` — the warm manifest survives runtime-only knobs** (`pipeline/manifest.rs`): the
+    frame-rate cap, the other mouse and DualSense options, the auto-center hold, the turn limit, crowd and
+    traffic density, the weather fix, `LARP_NO_TEARING` and `LARP_DLSS_PRESET` are listed as runtime-only, so
+    changing one no longer throws the warm pipeline list away (the idea of vodka `#1873`, extended to this
+    fork's knobs). At load, one info line names the variables set that the identity follows and those it
+    leaves out (names only). Drop the names upstream lists itself at the next sync.
+    Tests: `pacing_input_and_title_memory_knobs_keep_the_warm_manifest`,
+    `identity_env_names_split_followed_from_left_out`.
+
 ---
 
 ## 3. Building & Testing on CachyOS / Arch Linux
