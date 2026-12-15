@@ -325,6 +325,8 @@
         "look.start.scroll_scope_zoom.label": "La molette zoome dans les lunettes",
         "look.start.sensitivity.about": "Rotation de la caméra par mouvement de souris (1 par défaut).",
         "look.start.sensitivity.label": "Sensibilité de la souris",
+        "look.start.smooth_steering.about": "Lorsque la conduite au clavier est activée, les touches A et D font tourner le volant progressivement.",
+        "look.start.smooth_steering.label": "Direction progressive au clavier",
         "look.start.stream_budget.about": "Mémoire où le jeu charge textures et géométrie, au lieu de celle de la console : à baisser pour une carte avec moins de mémoire.",
         "look.start.stream_budget.label": "Budget de streaming",
         "look.start.stretch.about": "Remplit toute la fenêtre au lieu de garder les proportions avec des bandes.",

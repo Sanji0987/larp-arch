@@ -322,6 +322,8 @@
         "look.start.scroll_scope_zoom.label": "Fare tekeri dürbünü yakınlaştırır",
         "look.start.sensitivity.about": "Fare hareketine göre kameranın dönme miktarı (varsayılan 1).",
         "look.start.sensitivity.label": "Fare hassasiyeti",
+        "look.start.smooth_steering.about": "Klavyeyle sürüş açıkken A ve D tuşları direksiyonu kademeli olarak çevirir.",
+        "look.start.smooth_steering.label": "Klavyeyle yumuşak direksiyon",
         "look.start.stream_budget.about": "Oyunun doku ve geometri akıttığı bellek, konsolunki yerine: daha az belleği olan kartlarda düşürün.",
         "look.start.stream_budget.label": "Akış bütçesi",
         "look.start.stretch.about": "Oranını şeritlerle korumak yerine tüm pencereyi görüntüyle doldurur.",

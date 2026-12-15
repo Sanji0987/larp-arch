@@ -324,6 +324,8 @@
         "look.start.scroll_scope_zoom.label": "滑鼠滾輪縮放瞄準鏡",
         "look.start.sensitivity.about": "滑鼠移動時鏡頭轉動的幅度（預設 1）。",
         "look.start.sensitivity.label": "滑鼠靈敏度",
+        "look.start.smooth_steering.about": "開啟鍵盤駕駛後，按 A 和 D 鍵可逐漸轉動方向盤。",
+        "look.start.smooth_steering.label": "鍵盤平滑轉向",
         "look.start.stream_budget.about": "遊戲串流材質與幾何所用的記憶體（取代主機的）：記憶體較小的顯示卡可調低。",
         "look.start.stream_budget.label": "串流預算",
         "look.start.stretch.about": "用畫面填滿整個視窗，而不是加黑邊保持比例。",

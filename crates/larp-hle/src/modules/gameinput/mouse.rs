@@ -1307,6 +1307,7 @@ struct LiveStore {
     scope_sens: f32,
     vehicle_auto_center: AutoCenterMode,
     keyboard_driving: bool,
+    steering_ms: Option<f32>,
     enabled: bool,
     profile: Profile,
 }
@@ -1679,6 +1680,10 @@ fn sync_atomics(s: &LiveStore) {
     SCOPE_SENS_BITS.store(s.scope_sens.to_bits(), Ordering::Relaxed);
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
+    if smooth_steering_ms() != s.steering_ms {
+        set_smooth_steering_ms(s.steering_ms);
+        tracing::info!(ramp_ms = s.steering_ms.unwrap_or(0.0), "controls: smooth keyboard steering ramp, zero disables it");
+    }
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
     crate::vehicle::set_keyboard_driving(s.keyboard_driving);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
@@ -1859,18 +1864,8 @@ fn store() -> &'static Mutex<LiveStore> {
         // switch reader above is for env vars.
         let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let wheel_phone_back = custom.get("wheel_phone_back").is_none_or(|v| on_off(v));
-        let smooth_steering_ms = custom
-            .get("smooth_steering")
-            .and_then(|v| parse_smooth_steering_ms(v))
-            .or_else(|| {
-                if custom.contains_key("smooth_steering") {
-                    None
-                } else {
-                    std::env::var("LARP_SMOOTH_STEERING")
-                        .ok()
-                        .and_then(|v| parse_smooth_steering_ms(&v))
-                }
-            });
+        let smooth_steering_ms = custom.get("smooth_steering")
+            .map_or_else(default_steering_ms, |v| parse_smooth_steering_ms(v));
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
         WHEEL_PHONE_BACK.store(wheel_phone_back, Ordering::Relaxed);
@@ -1878,7 +1873,6 @@ fn store() -> &'static Mutex<LiveStore> {
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
-        set_smooth_steering_ms(smooth_steering_ms);
 
         let bindings = Arc::new(build_bindings(&custom));
         if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() || smooth_steering_ms.is_some() {
@@ -1932,6 +1926,7 @@ fn store() -> &'static Mutex<LiveStore> {
             scope_sens,
             vehicle_auto_center: auto_center,
             keyboard_driving,
+            steering_ms: smooth_steering_ms,
             enabled,
             profile,
         };
@@ -2063,13 +2058,32 @@ pub(crate) fn smooth_steering() -> bool {
 /// Switches smooth keyboard steering at once and saves it as `smooth_steering`:
 /// `1` (upstream's 120 ms ramp) or `0`.
 pub(crate) fn set_smooth_steering(on: bool) -> Result<PathBuf, String> {
-    let path = mutate_and_save(|s| {
-        let val = if on { "1" } else { "0" };
-        s.entries.insert("smooth_steering".to_owned(), val.to_owned());
-        s.raw_text = upsert_ini_key(&s.raw_text, "smooth_steering", &[], val);
-    })?;
-    set_smooth_steering_ms(on.then_some(DEFAULT_STEERING_RAMP_MS));
-    Ok(path)
+    mutate_and_save(|s| write_steering(s, on.then_some(DEFAULT_STEERING_RAMP_MS)))
+}
+
+fn default_steering_ms() -> Option<f32> {
+    std::env::var("LARP_SMOOTH_STEERING").ok().and_then(|v| parse_smooth_steering_ms(&v))
+}
+
+fn steering_text(ms: Option<f32>) -> String {
+    match ms {
+        None => "0".to_owned(),
+        Some(v) if v == DEFAULT_STEERING_RAMP_MS => "1".to_owned(),
+        Some(v) => v.to_string(),
+    }
+}
+
+/// The current steering ramp as controls.ini reads it, including custom timings.
+pub(crate) fn steering_for_export() -> String {
+    let _ = load_config();
+    steering_text(smooth_steering_ms())
+}
+
+fn write_steering(s: &mut LiveStore, ms: Option<f32>) {
+    let text = steering_text(ms);
+    s.steering_ms = ms;
+    s.raw_text = upsert_ini_key(&s.raw_text, "smooth_steering", &[], &text);
+    s.entries.insert("smooth_steering".to_owned(), text);
 }
 
 pub(crate) fn scope_wheel_zoom() -> bool {
@@ -2268,6 +2282,8 @@ pub(crate) struct ControlsImport {
     pub(crate) scope_sensitivity: Option<f32>,
     pub(crate) vehicle_auto_center: Option<AutoCenterMode>,
     pub(crate) keyboard_driving: Option<bool>,
+    /// Missing leaves it unchanged. Zero turns it off, otherwise milliseconds.
+    pub(crate) steering_ms: Option<f32>,
     /// Control key and its checked key text, or `None` to restore the default.
     pub(crate) binds: Vec<(&'static str, Option<String>)>,
 }
@@ -2286,6 +2302,7 @@ impl ControlsImport {
             self.scope_sensitivity.is_some(),
             self.vehicle_auto_center.is_some(),
             self.keyboard_driving.is_some(),
+            self.steering_ms.is_some(),
         ]
         .into_iter()
         .filter(|&b| b)
@@ -2350,6 +2367,9 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
             let val = mode.ini_value();
             s.entries.insert("vehicle_auto_center".to_owned(), val.to_owned());
             s.raw_text = upsert_ini_key(&s.raw_text, "vehicle_auto_center", &[], val);
+        }
+        if let Some(ms) = c.steering_ms {
+            write_steering(s, (ms > 0.0).then_some(ms));
         }
         if let Some(on) = c.keyboard_driving {
             s.keyboard_driving = on;
@@ -2830,6 +2850,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.scope_wheel_zoom = true;
         s.scope_sens = 1.0;
         s.vehicle_auto_center = default_vehicle_auto_center();
+        s.steering_ms = default_steering_ms();
         s.enabled = controls_mode() != ControlsMode::Pad;
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
         s.profile = Profile::Classic;
@@ -4834,7 +4855,7 @@ static STEER: Mutex<SteerState> = Mutex::new(SteerState { raw: 0.0, last_us: 0 }
 /// blank values explicitly disable (`None`), switch words reuse `larp_core::switch::on_off`
 /// (`0`/`off`/`false`/`no` -> `None`; `1`/`on`/`true`/`yes` -> default `120 ms`), and any
 /// other finite number `> 0.0` clamps to `30..=500 ms`. Quoted values are not unquoted.
-fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
+pub(crate) fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -9427,9 +9448,9 @@ mod tests {
 
     #[test]
     fn the_f10_smooth_steering_row_writes_what_the_parser_reads() {
-        // `set_smooth_steering` saves `1` or `0`: on is upstream's 120 ms ramp, off is none.
-        assert_eq!(parse_smooth_steering_ms("1"), Some(DEFAULT_STEERING_RAMP_MS));
-        assert_eq!(parse_smooth_steering_ms("0"), None);
+        for ms in [None, Some(DEFAULT_STEERING_RAMP_MS), Some(85.5)] {
+            assert_eq!(parse_smooth_steering_ms(&steering_text(ms)), ms);
+        }
     }
 
     #[test]

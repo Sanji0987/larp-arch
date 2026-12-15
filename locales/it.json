@@ -322,6 +322,8 @@
         "look.start.scroll_scope_zoom.label": "La rotellina regola lo zoom dei mirini",
         "look.start.sensitivity.about": "Di quanto ruota la telecamera per il movimento del mouse (1 è il valore predefinito del layer).",
         "look.start.sensitivity.label": "Sensibilità del mouse",
+        "look.start.smooth_steering.about": "Con la guida da tastiera attiva, A e D fanno girare il volante gradualmente.",
+        "look.start.smooth_steering.label": "Sterzata progressiva da tastiera",
         "look.start.stream_budget.about": "La memoria in cui il gioco carica texture e geometria, al posto di quella della console: abbassala per una scheda con meno memoria.",
         "look.start.stream_budget.label": "Budget di streaming",
         "look.start.stretch.about": "Riempie tutta la finestra con l'immagine invece di mantenerne le proporzioni con delle barre.",

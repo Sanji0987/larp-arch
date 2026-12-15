@@ -321,6 +321,8 @@
         "look.start.scroll_scope_zoom.label": "Kółko myszy przybliża w lunetach",
         "look.start.sensitivity.about": "Jak bardzo obraca się kamera przy ruchu myszy (1 to wartość domyślna warstwy).",
         "look.start.sensitivity.label": "Czułość myszy",
+        "look.start.smooth_steering.about": "Gdy sterowanie pojazdem za pomocą klawiatury jest aktywne, klawisze A i D stopniowo obracają kierownicę.",
+        "look.start.smooth_steering.label": "Płynne skręcanie na klawiaturze",
         "look.start.stream_budget.about": "Pamięć, do której gra strumieniuje tekstury i geometrię, zamiast wartości z konsoli: zmniejsz ją dla karty z mniejszą ilością pamięci.",
         "look.start.stream_budget.label": "Budżet strumieniowania",
         "look.start.stretch.about": "Wypełnia obrazem całe okno zamiast zachowywać proporcje z czarnymi pasami.",

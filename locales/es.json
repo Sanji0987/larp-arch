@@ -323,6 +323,8 @@
         "look.start.scroll_scope_zoom.label": "La rueda del ratón hace zoom en las miras",
         "look.start.sensitivity.about": "Cuánto gira la cámara al mover el ratón (1 es el valor por defecto).",
         "look.start.sensitivity.label": "Sensibilidad del ratón",
+        "look.start.smooth_steering.about": "Con la conducción por teclado activada, A y D giran el volante de forma gradual.",
+        "look.start.smooth_steering.label": "Dirección suave con teclado",
         "look.start.stream_budget.about": "Memoria en la que el juego carga texturas y geometría, en lugar de la de la consola: bájala en tarjetas con menos memoria.",
         "look.start.stream_budget.label": "Presupuesto de streaming",
         "look.start.stretch.about": "Llena toda la ventana con la imagen en lugar de mantener su proporción con bandas.",
