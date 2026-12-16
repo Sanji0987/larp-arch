@@ -39,6 +39,38 @@ shaders to `target/shader-replace/`; a deployment needs both. The unit tests run
 
 You supply the game files yourself. Nothing from the game is in this repository.
 
+## Checking this code for malware
+
+Game-themed malware spread in December 2026, for example through GitHub comments telling people to paste
+`iex (irm …)` into PowerShell. Don't take anyone's word for a build, mine included. Here is what was checked
+for this fork, and how to repeat it:
+
+- **Read what runs at build time.** `build.rs` files, `.cargo/`, scripts and CI workflows run on your machine
+  or your runner. In this fork they start `dxc` (the shader compiler), `git` (to stamp the commit into the
+  exe), `rustc -V`, and the C++ compiler for D3D12 Memory Allocator, and nothing else; check that a new
+  version still does only that.
+- **Check the dependencies.** Every crate in `Cargo.lock` comes from crates.io. Compare a new crate's
+  checksum with the crates.io index (`https://index.crates.io/`), or run `cargo deny` / `cargo audit`.
+- **Pattern-scan the source.** [`tools/security-scan/`](tools/security-scan/) looks for network access,
+  process starts, persistence, credential theft, obfuscation, injection, miners and droppers. On an update,
+  keep only the hits on lines it added and read each one in context.
+- **Scan binaries you download.** Run ClamAV and YARA rules (for example Neo23x0's signature-base) over
+  release archives and DLLs. Check the Authenticode signatures of vendor DLLs (NVIDIA DLSS / Streamline, AMD
+  FidelityFX). Look up file hashes on VirusTotal: a hash lookup does not upload your file.
+- **Decompile .NET launchers before running them**, with ILSpy (`ilspycmd`) or dnSpy. Look for downloads,
+  `Process.Start` and requests for administrator rights.
+
+To have an AI assistant run these checks for you, paste the prompt in [`security-prompt.md`](security-prompt.md):
+it starts by listing which tools and MCP servers (VirusTotal, GitHub) it has, maps the tree, and reviews it
+read-only.
+
+How this fork was reviewed: with an AI coding assistant (Claude Code). It read the build scripts and
+dependency changes in full, ran the pattern scan on the lines each upstream sync added, ran ClamAV and YARA
+(no hits), checked the vendor DLLs' signatures, and looked up file hashes on VirusTotal through an MCP server
+(lookups only). Forks it took ideas from were scanned the same way before any of their code was read for
+porting. Nothing malicious was found. That is a record of what was checked, not a guarantee: check again
+yourself.
+
 ## License
 
 GPL-3.0-or-later ([`LICENSE`](LICENSE)). The upstream project's authors hold the copyright on their code;
