@@ -321,6 +321,8 @@
         "look.start.scroll_scope_zoom.label": "A roda do mouse dá zoom nas lunetas",
         "look.start.sensitivity.about": "Quanto a câmera gira com o movimento do mouse (1 é o padrão da camada).",
         "look.start.sensitivity.label": "Sensibilidade do mouse",
+        "look.start.smooth_steering.about": "Com a direção pelo teclado ativada, as teclas A e D viram o volante gradualmente.",
+        "look.start.smooth_steering.label": "Direção suave no teclado",
         "look.start.stream_budget.about": "Memória onde o jogo carrega texturas e geometria por streaming, no lugar da do console: reduza para uma placa com menos memória.",
         "look.start.stream_budget.label": "Limite de streaming",
         "look.start.stretch.about": "Preenche toda a janela com a imagem em vez de manter a proporção com barras.",

@@ -3306,17 +3306,16 @@ static CARD_CLOCK_WATCHED: [std::sync::atomic::AtomicBool; 2] =
 /// `None`, with no line, while the clock's threads do not watch both queues
 /// ([`CARD_CLOCK_WATCHED`]).
 ///
-/// The line is at debug, which a release build does not log, except with
-/// `LARP_CARD_TIMES` set ([`crate::cardzones::times`]): asked for, it is at
-/// info, so a release play.log can tell the card idle behind the submitting
-/// thread from a queue standing at a wait for the other.
+/// Log the existing queue counters without enabling per-program GPU timestamps.
+/// Full card timing always includes this line, even with `LARP_LOG_QUEUE_CLOCK=0`.
 fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
     let figures = CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
         return None;
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - figures[0] / ms)).clamp(0.0, 100.0) } else { 0.0 };
-    if crate::cardzones::times() {
+    static LOG_CLOCK: OnceLock<bool> = OnceLock::new();
+    if crate::cardzones::times() || *LOG_CLOCK.get_or_init(|| larp_core::switch::asked("LARP_LOG_QUEUE_CLOCK").unwrap_or(true)) {
         tracing::info!("{}", card_clock_text(figures, busy));
     } else {
         tracing::debug!("{}", card_clock_text(figures, busy));
@@ -9380,6 +9379,145 @@ fn blocked_by(
     None
 }
 
+// Keep the original order of first use: all copies share one merge budget.
+// The asking covers plain refreshes and planned sources. The stale check
+// covers plain AND exact refreshes, including unwatched ones, but never
+// extends to a planned source just because it was asked about.
+struct RefreshIndex<T> {
+    slots: FastMap<usize, usize>,
+    spans: Vec<(std::sync::Arc<T>, usize, usize)>,
+    steps: usize,
+}
+
+impl<T> RefreshIndex<T> {
+    fn new() -> Self {
+        Self { slots: FastMap::default(), spans: Vec::new(), steps: 0 }
+    }
+
+    fn add(&mut self, shadow: &std::sync::Arc<T>, from: usize, to: usize) {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let slot = self.slots.entry(key).or_insert_with(|| {
+            self.spans.push((shadow.clone(), from, to));
+            self.spans.len() - 1
+        });
+        let span = &mut self.spans[*slot];
+        span.1 = span.1.min(from);
+        span.2 = span.2.max(to);
+        self.steps += 1;
+    }
+
+    fn clear(&mut self) {
+        self.spans.reuse();
+        self.slots.reuse();
+        self.steps = 0;
+    }
+}
+
+impl RefreshIndex<crate::shadow::Shadow> {
+    fn stale(&self) -> bool {
+        // The relay may have landed writes during the asking or its recheck.
+        // merge_under_writes consults the live pending ranges under their
+        // lock and returns false for an empty set. No preliminary lock.
+        let mut runs_left = 512;
+        self.spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshMode {
+    Off,
+    On,
+    Alternate,
+}
+
+/// `LARP_OPT_REFRESH_SPANS`: `ab` alternates, an on word indexes, an off word
+/// keeps the separate scan. Unset, empty or not a switch word keeps the
+/// default `ab`, which is what `larp_core::switch` warns for such a value.
+fn parse_refresh_mode(value: Option<&std::ffi::OsStr>) -> RefreshMode {
+    if value.is_some_and(|v| larp_core::switch::match_word(&v.to_string_lossy(), &["ab"]).is_some()) {
+        return RefreshMode::Alternate;
+    }
+    match larp_core::switch::asked_in("LARP_OPT_REFRESH_SPANS", value) {
+        Some(true) => RefreshMode::On,
+        Some(false) => RefreshMode::Off,
+        None => RefreshMode::Alternate,
+    }
+}
+
+fn refresh_mode() -> RefreshMode {
+    static MODE: OnceLock<RefreshMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_refresh_mode(std::env::var_os("LARP_OPT_REFRESH_SPANS").as_deref());
+        tracing::info!(?mode, "submission: refresh span indexing (LARP_OPT_REFRESH_SPANS)");
+        mode
+    })
+}
+
+// Only a choice between equivalent scans. Each submission takes one
+// snapshot and keeps it through the recheck, even across a report.
+static INDEX_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn index_refreshes() -> bool {
+    match refresh_mode() {
+        RefreshMode::Off => false,
+        RefreshMode::On => true,
+        RefreshMode::Alternate => INDEX_PHASE.load(Ordering::Relaxed),
+    }
+}
+
+// One update per nonempty submission under the submit lock, read by the
+// frame meter. The count of spans is an upper bound on merge calls because
+// the first required settle stops the search.
+static REFRESH_TOTALS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(test)]
+mod refresh_index_tests {
+    use super::RefreshIndex;
+    use std::sync::Arc;
+
+    /// A value the switch reader warns about keeps the default `ab`, as the
+    /// warning says; only an off word takes the separate scan.
+    #[test]
+    fn refresh_mode_takes_ab_for_unset_empty_and_unknown_values() {
+        use super::{RefreshMode, parse_refresh_mode};
+        for (value, mode) in [
+            (None, RefreshMode::Alternate),
+            (Some("ab"), RefreshMode::Alternate),
+            (Some(" AB "), RefreshMode::Alternate),
+            (Some("1"), RefreshMode::On),
+            (Some("on"), RefreshMode::On),
+            (Some("0"), RefreshMode::Off),
+            (Some("off"), RefreshMode::Off),
+            (Some(""), RefreshMode::Alternate),
+            (Some("maybe"), RefreshMode::Alternate),
+        ] {
+            assert_eq!(parse_refresh_mode(value.map(std::ffi::OsStr::new)), mode, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_views_keep_the_first_order_and_separate_equal_owners() {
+        let (a, b) = (Arc::new(7), Arc::new(7));
+        let mut index = RefreshIndex::new();
+        for (owner, from, to) in [(&b, 9, 12), (&a, 3, 5), (&b, 1, 2), (&b, 7, 20)] {
+            index.add(owner, from, to);
+        }
+        assert_eq!(index.steps, 4);
+        assert_eq!(index.spans.len(), 2);
+        assert!(Arc::ptr_eq(&index.spans[0].0, &b));
+        assert!(Arc::ptr_eq(&index.spans[1].0, &a));
+        assert_eq!(index.spans[0].1, 1);
+        assert_eq!(index.spans[0].2, 20);
+        assert_eq!(index.spans[1].1, 3);
+        assert_eq!(index.spans[1].2, 5);
+        index.clear();
+        assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (1, 1));
+        index.add(&a, 8, 8);
+        assert_eq!(index.steps, 1);
+        assert_eq!(index.spans, [(a, 8, 8)]);
+    }
+}
+
 /// With flights in the air, after the submission's write-watch asking:
 /// whether `runs` refresh a range of a host copy that a flight's shaders
 /// may write and that the title wrote since it was last copied. The
@@ -14017,6 +14155,8 @@ impl Host {
         // ranges.
         {
             thread_local! {
+                static REFRESH_INDEX: std::cell::RefCell<RefreshIndex<crate::shadow::Shadow>> =
+                    std::cell::RefCell::new(RefreshIndex::new());
                 static ASK_SCRATCH: std::cell::RefCell<(FastMap<usize, (usize, usize)>, Vec<(usize, usize)>)> =
                     std::cell::RefCell::new((FastMap::default(), Vec::new()));
             }
@@ -14024,8 +14164,16 @@ impl Host {
                 let (spans, ranges) = &mut *cell.borrow_mut();
                 spans.reuse();
                 ranges.reuse();
+                let mut index = (behind && index_refreshes()).then(|| REFRESH_INDEX.with_borrow_mut(|i| {
+                    std::mem::replace(i, RefreshIndex::new())
+                }));
                 for list in runs {
                     for step in &list.deferred().copies {
+                        if let Some(index) = &mut index
+                            && let Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) = step
+                        {
+                            index.add(shadow, *address, *address + *len);
+                        }
                         if let Step::Refresh(shadow, address, len, _) = step
                             && !shadow.unwatched()
                         {
@@ -14081,7 +14229,20 @@ impl Host {
                 // may write too, and this submission refreshes it. The flights
                 // are settled, and the asking made again: the copy-back wrote
                 // title memory, which other copies of it must see.
-                if behind && stale_under_flights(runs) {
+                let stale = if let Some(mut index) = index {
+                    let stale = index.stale();
+                    if index.steps != 0 {
+                        REFRESH_TOTALS[0].fetch_add(index.steps as u64, Ordering::Relaxed);
+                        REFRESH_TOTALS[1].fetch_add(index.spans.len() as u64, Ordering::Relaxed);
+                        REFRESH_TOTALS[2].fetch_add(u64::from(stale), Ordering::Relaxed);
+                    }
+                    index.clear();
+                    REFRESH_INDEX.with_borrow_mut(|i| *i = index);
+                    stale
+                } else {
+                    behind && stale_under_flights(runs)
+                };
+                if stale {
                     self.settle(&mut submitted, WHY_STALE);
                     crate::watch::ask_once(ranges);
                 }
@@ -18799,6 +18960,16 @@ impl Meter {
                 tracing::info!("{line}");
             }
             crate::list::record_priority_line();
+            let indexed = match refresh_mode() {
+                RefreshMode::Alternate => INDEX_PHASE.fetch_xor(true, Ordering::Relaxed),
+                RefreshMode::On => true,
+                RefreshMode::Off => false,
+            };
+            let [steps, copies, settles] = REFRESH_TOTALS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+            tracing::info!(
+                indexed, steps, copies, settles,
+                "submission: refresh scan for the frame-rate line above, indexed steps, copies summed over indexed submissions and their stale settles"
+            );
             crate::cardzones::report();
             crate::mesh_rest::line(frames);
             crate::shadow::memory_line();

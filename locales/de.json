@@ -325,6 +325,8 @@
         "look.start.scroll_scope_zoom.label": "Mausrad zoomt Zielfernrohre",
         "look.start.sensitivity.about": "Wie weit sich die Kamera pro Mausbewegung dreht (1 ist Standard).",
         "look.start.sensitivity.label": "Mausempfindlichkeit",
+        "look.start.smooth_steering.about": "Bei aktivierter Tastatursteuerung lenken A und D allmählich ein.",
+        "look.start.smooth_steering.label": "Sanfte Tastaturlenkung",
         "look.start.stream_budget.about": "Speicher für gestreamte Texturen und Geometrie statt dem der Konsole: für Karten mit weniger Speicher senken.",
         "look.start.stream_budget.label": "Streaming-Budget",
         "look.start.stretch.about": "Füllt das ganze Fenster mit dem Bild, statt das Seitenverhältnis mit Balken zu halten.",

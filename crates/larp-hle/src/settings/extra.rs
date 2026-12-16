@@ -24,6 +24,7 @@ pub(super) enum Store {
     WheelInvert,
     /// `scroll_scope_zoom`: the wheel zooms rifle scopes.
     ScopeWheelZoom,
+    SmoothSteering,
     /// `scope_sensitivity`: the look speed through a zooming scope.
     ScopeSensitivity,
     VehicleAutoCenter,
@@ -59,6 +60,7 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "invert_y", store: Store::InvertY, values: OFF_ON, first: None },
     Start { key: "wheel_invert", store: Store::WheelInvert, values: OFF_ON, first: None },
+    Start { key: "smooth_steering", store: Store::SmoothSteering, values: OFF_ON, first: None },
     Start { key: "scroll_scope_zoom", store: Store::ScopeWheelZoom, values: ON_OFF, first: None },
     Start {
         key: "scope_sensitivity",
@@ -237,7 +239,7 @@ pub(super) fn name(text: &'static str) -> &'static str {
 pub(super) fn live_now(o: &Start) -> bool {
     match o.store {
         Store::VehicleAutoCenter => crate::vehicle::auto_center_hook_active(),
-        Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::ScopeWheelZoom | Store::ScopeSensitivity => true,
+        Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::ScopeWheelZoom | Store::ScopeSensitivity | Store::SmoothSteering => true,
         Store::Menu => matches!(
             o.key,
             "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
@@ -307,8 +309,8 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
         return Selection { index, custom: None };
     }
     let index = match o.store {
-        Store::Sensitivity => {
-            let sens = mouse::look_sensitivity();
+        Store::Sensitivity | Store::ScopeSensitivity => {
+            let sens = if o.store == Store::Sensitivity { mouse::look_sensitivity() } else { mouse::scope_sensitivity() };
             let (index, distance) = o.values.iter().enumerate()
                 .map(|(i, (value, _))| (i, (value.parse::<f32>().expect("numeric sensitivity choice") - sens).abs()))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -317,16 +319,9 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
         }
         Store::InvertY => usize::from(mouse::look_invert_y()),
         Store::WheelInvert => usize::from(mouse::wheel_invert()),
+        Store::SmoothSteering => usize::from(mouse::smooth_steering()),
         // ON_OFF: on is the first value.
         Store::ScopeWheelZoom => usize::from(!mouse::scope_wheel_zoom()),
-        Store::ScopeSensitivity => {
-            let sens = mouse::scope_sensitivity();
-            let (index, distance) = o.values.iter().enumerate()
-                .map(|(i, (value, _))| (i, (value.parse::<f32>().expect("numeric scope sensitivity choice") - sens).abs()))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .expect("scope sensitivity presets");
-            return Selection { index, custom: (distance != 0.0).then_some(sens) };
-        }
         Store::VehicleAutoCenter => {
             let value = mouse::vehicle_auto_center_mode().ini_value();
             o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
@@ -436,10 +431,14 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
     }
 }
 
-/// The value an option has when the file has none: the first, but for the panels' size, whose
-/// default (100 %) is in the middle so that smaller sizes come before it.
-fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+/// Reset uses the default choice even when it falls between two other values.
+pub(super) fn default_of(o: &Start) -> usize {
+    let value = match o.key {
+        "panel_scale" => "100",
+        "vehicle_auto_center" => mouse::DEFAULT_AUTO_CENTER.ini_value(),
+        _ => return 0,
+    };
+    o.values.iter().position(|(v, _)| *v == value).unwrap_or(0)
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
@@ -485,6 +484,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         Store::Sensitivity => Some(mouse::set_sensitivity(value.parse().expect("numeric sensitivity choice"))),
         Store::InvertY => Some(mouse::set_invert_y(value == "1")),
         Store::WheelInvert => Some(mouse::set_wheel_invert(value == "1")),
+        Store::SmoothSteering => Some(mouse::set_smooth_steering(value == "1")),
         Store::ScopeWheelZoom => Some(mouse::set_scope_wheel_zoom(value == "1")),
         Store::ScopeSensitivity => Some(mouse::set_scope_sensitivity(value.parse().expect("numeric scope sensitivity choice"))),
         Store::VehicleAutoCenter => Some(mouse::set_vehicle_auto_center_mode(
@@ -1218,7 +1218,15 @@ mod tests {
     }
 
     #[test]
-    fn every_start_option_has_a_default_first_and_distinct_values() {
+    fn reset_uses_the_actual_default_instead_of_the_first_choice() {
+        for (key, expected) in [("vehicle_auto_center", "auto"), ("smooth_steering", "0"), ("panel_scale", "100")] {
+            let row = &STARTS[start(key).unwrap()];
+            assert_eq!(row.values[default_of(row)].0, expected);
+        }
+    }
+
+    #[test]
+    fn every_start_option_has_distinct_values() {
         for o in STARTS {
             let mut seen: Vec<&str> = Vec::new();
             for (v, _) in o.values {

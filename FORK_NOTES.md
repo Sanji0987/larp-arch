@@ -11,12 +11,14 @@
 
 - **Upstream:** `upstream`. Development and review happen on `the upstream repository`;
   `the upstream repository` mirrors the same `main`.
-- **Upstream base:** `main` at `07e095bb` (2026-12-15; the previous bases were `86f734ef` (after the
-  `v1.4-rc.1` tag), `1543b9a6`, `c04fc84d`, `2447376` and `9344c6e`).
-- **Fork delta:** a short stack of commits on top of that base (`git log --oneline 07e095bb..HEAD`):
+- **Upstream base:** `main` at `76a835b5` (2026-12-15, evening; the previous bases were `07e095bb`,
+  `86f734ef` (after the `v1.4-rc.1` tag), `1543b9a6`, `c04fc84d`, `2447376` and `9344c6e`).
+- **Fork delta:** a short stack of commits on top of that base (`git log --oneline 76a835b5..HEAD`):
   two Wine survival fixes, one release-telemetry commit, the fork's mouse & keyboard commits, four
   upstream PRs carried until upstream merges them, the depth of field row, `#2563`'s density sliders, and
-  a Smooth keyboard steering row, and tooling/docs. Section 2 lists them. The `07e095bb` re-base merged
+  a Smooth keyboard steering row, and tooling/docs. Section 2 lists them. The `76a835b5` re-base kept the fork's log mirror block (item 1)
+  ahead of upstream's in-place startup read (`#6868`, `prepare_owned`), and the refresh-span trial's
+  stale check without the `settling` timer upstream took out of that block (`#6872`). The `07e095bb` re-base merged
   upstream's pause / shop menu probe (`#6718`: `HudMenuState`, `refresh_hud_state_cache`, the vehicle keys
   yield in those menus, and `Q` held for the radio stays D-pad Left across `Tab`) with the fork's motion
   drop: `refresh_hud_state_cache` also drops the camera motion gathered while the menu state is `Open` or
@@ -42,8 +44,8 @@
   (`#5656`) in `mnk_pad`, and the logging commit's `on_wine` re-export, which upstream now makes itself.
   The `9344c6e` re-base had put the turn-limit test beside upstream's render-phase test and `#4872`'s
   focus retake beside upstream's pad map-cursor ownership (`#4276`; its tests use `INPUT_TEST_LOCK`).
-- **Zero another fork cross-ports.** Nothing is ported from another fork or any other fork. These come straight from
-  upstream and must not be re-applied here:
+- **No another fork cross-ports.** Item 23 adapts a vodka idea. The following changes already came
+  from upstream and should be skipped during a sync.
   - Classic PC as the default controls profile (`#2471`) and the direct 1:1 mouse camera (`1cb294f`).
   - Pipeline warm manifest, seeded catalog index, cached root signatures, worker boosts (`#2007`).
   - `Tab + Q` = `LB + RB` at the wheel (upstream's `lb_key_held`); the fork's own version was dropped.
@@ -63,7 +65,7 @@
 
 ---
 
-## 2. Fork Commits (on top of `07e095bb`)
+## 2. Fork Commits (on top of `76a835b5`)
 
 ### Wine survival fixes (1 here, plus item 19)
 
@@ -159,6 +161,17 @@ every platform, in a form both compilers accept. Fixes 1, 2 and 3 are upstream n
     upstream's `smooth_steering` (`#4329`, a 120 ms ramp on A / D at the wheel) at once and saves `1` / `0`
     to `controls.ini`; upstream reads it only at startup. Off by default, as upstream has it.
     Test: `the_f10_smooth_steering_row_writes_what_the_parser_reads`.
+
+### Added on the `07e095bb` base
+
+23. **`fix(gpu/pipeline)` — the warm manifest survives runtime-only knobs** (`pipeline/manifest.rs`): the
+    frame-rate cap, the other mouse and DualSense options, the auto-center hold, the turn limit, crowd and
+    traffic density, the weather fix, `LARP_NO_TEARING` and `LARP_DLSS_PRESET` are listed as runtime-only, so
+    changing one no longer throws the warm pipeline list away (the idea of vodka `#1873`, extended to this
+    fork's knobs). At load, one info line names the variables set that the identity follows and those it
+    leaves out (names only). Drop the names upstream lists itself at the next sync.
+    Tests: `pacing_input_and_title_memory_knobs_keep_the_warm_manifest`,
+    `identity_env_names_split_followed_from_left_out`.
 
 ---
 

@@ -5675,7 +5675,17 @@ mod tests {
 
     #[test]
     fn a_wait_out_of_frame_budget_does_not_mark_the_pipeline_waited_for() {
-        // Frames no other test uses: `wait_budgeted`'s budget is per frame.
+        // wait_budgeted remembers the newest frame process-wide. A test
+        // using a newer frame would permanently consume this one's budget.
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_wait_out_of_frame_budget_does_not_mark_the_pipeline_waited_for",
+            &[],
+            out_of_budget_body,
+        );
+    }
+
+    fn out_of_budget_body() {
         let frame = u64::MAX - 7;
         let p = Pending::new(Vec::new(), None);
         // The frame's budget is used up: it returns without waiting, so a
@@ -5690,6 +5700,17 @@ mod tests {
 
     #[test]
     fn a_same_frame_repeat_after_a_budget_miss_does_not_mark_the_pipeline_waited_for() {
+        // wait_budgeted remembers the newest frame process-wide. A test
+        // using a newer frame would permanently consume this one's budget.
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_same_frame_repeat_after_a_budget_miss_does_not_mark_the_pipeline_waited_for",
+            &[],
+            same_frame_repeat_body,
+        );
+    }
+
+    fn same_frame_repeat_body() {
         let frame = u64::MAX - 20;
         let p = Pending::new(Vec::new(), None);
         let ask = |p: &Pending, frame| {
@@ -5986,6 +6007,7 @@ mod tests {
 
     #[test]
     fn a_thread_still_on_an_older_frame_takes_none_of_a_newer_frames_budget() {
+        let _waits = super::testing::counted_waits();
         let budget = Duration::from_millis(500);
         let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
         // Frame 11 waits and uses nearly nothing: all but that is given back.
@@ -6019,6 +6041,7 @@ mod tests {
 
     #[test]
     fn a_frame_whose_budget_is_taken_gives_a_second_thread_nothing() {
+        let _waits = super::testing::counted_waits();
         let budget = Duration::from_millis(500);
         let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
         // While one thread waits with the whole budget, another of the same
@@ -6781,6 +6804,7 @@ mod tests {
 
     #[test]
     fn frame_budget_exhausts_within_frame_and_resets_next_frame() {
+        let _waits = super::testing::counted_waits();
         let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
         let budget = Duration::from_millis(8);
         let mut ran = 0usize;

@@ -110,6 +110,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(CONTROLS_SECTION, "scope_sensitivity", format!("{:.2}", mouse::scope_sensitivity())));
     out.push(entry(CONTROLS_SECTION, "vehicle_auto_center", mouse::vehicle_auto_center_mode().ini_value()));
     out.push(entry(CONTROLS_SECTION, "keyboard_driving", if mouse::keyboard_driving_wanted() { "1" } else { "0" }));
+    out.push(entry(CONTROLS_SECTION, "smooth_steering", mouse::steering_for_export()));
     // A preset profile is its name; only a custom layout lists its target pad layout and keys.
     if profile == Profile::Custom {
         out.push(entry(CONTROLS_SECTION, "pad_layout", mouse::pad_layout().as_str()));
@@ -324,6 +325,11 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
                 "sensitivity" => match l.value.parse::<f32>().ok().filter(|v| (mouse::MIN_SENS..=mouse::MAX_SENS).contains(v)) {
                     Some(v) => plan.controls.sensitivity = Some(v),
+                    None => bad(&mut plan),
+                },
+                "smooth_steering" => match mouse::parse_smooth_steering_ms(&l.value) {
+                    Some(ms) => plan.controls.steering_ms = Some(ms),
+                    None if flag(&l.value) == Some(false) => plan.controls.steering_ms = Some(0.0),
                     None => bad(&mut plan),
                 },
                 "keyboard_driving" => match flag(&l.value) {
@@ -817,6 +823,24 @@ mod tests {
             planned.controls.binds,
             [("map", Some("none".to_owned())), ("confirm", Some("F8".to_owned())), ("cancel", None)]
         );
+    }
+
+    #[test]
+    fn steering_backup_retains_custom_ramp_and_reset_uses_the_environment() {
+        super::super::look::tests::with_controls(b"smooth_steering = 85.5\n", |state, path| {
+            let saved = plan(&parse(&render(&snapshot(state))).unwrap()).controls;
+            assert_eq!(saved.steering_ms, Some(85.5));
+            mouse::set_smooth_steering(false).unwrap();
+            assert!(!mouse::smooth_steering());
+            assert_eq!(plan(&parse(&render(&snapshot(state))).unwrap()).controls.steering_ms, Some(0.0));
+            mouse::import_controls(&saved).unwrap();
+            assert_eq!(mouse::steering_for_export(), "85.5");
+            let saved = std::fs::read_to_string(path).unwrap();
+            assert!(saved.lines().any(|line| line == "smooth_steering = 85.5"));
+            mouse::reset_defaults().unwrap();
+            assert!(!mouse::smooth_steering());
+            assert!(!mouse::parse_ini_text(&std::fs::read_to_string(path).unwrap()).contains_key("smooth_steering"));
+        });
     }
 
     #[test]

@@ -72,7 +72,7 @@ cargo xwin build \
     --target x86_64-pc-windows-msvc \
     "${extra_args[@]}"
 
-exe="$repo/target/x86_64-pc-windows-msvc/$out_profile/larp.exe"
+exe="${CARGO_TARGET_DIR:-$repo/target}/x86_64-pc-windows-msvc/$out_profile/larp.exe"
 echo
 echo "Built:  $exe"
-sha256sum "$exe"
+sha256sum -- "$exe"

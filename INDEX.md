@@ -11,7 +11,7 @@
 
 ## Base
 
-Upstream `upstream` `main` at `07e095bb` (2026-12-15), plus two Wine survival fixes (log files,
+Upstream `upstream` `main` at `76a835b5` (2026-12-15), plus two Wine survival fixes (log files,
 the menu blend pass), one release-telemetry commit, the fork's mouse & keyboard commits, four upstream
 PRs carried until they merge (`#3362`, `#3527`, `#3931`, `#3932`), a depth of field row, `#2563`'s crowd
 and traffic sliders, a Smooth keyboard steering row, and CachyOS build tooling. Zero another fork cross-ports.
@@ -59,12 +59,13 @@ cnf-cachyos/
         ├── hostmem.rs                            # Memory-account line at info every 30 s
         └── pipeline/
             ├── blobs.rs                          # Refused blob at warn, counts line at info, pub(crate) say()
+            ├── manifest.rs                       # Runtime-only options and warm manifest identity logging (item 23)
             └── make.rs                           # Wait-episode and "all made" lines at info, blob counts on queue drain
 ```
 
 To see the exact delta at any time:
 
 ```sh
-git log --oneline 07e095bb..HEAD
-git diff --stat 07e095bb HEAD
+git log --oneline 76a835b5..HEAD
+git diff --stat 76a835b5 HEAD
 ```

@@ -98,7 +98,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert", "+scroll_scope_zoom", "+scope_sensitivity"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.vehicle", &["*keyboard_driving"]),
+            ("look.section.vehicle", &["*keyboard_driving", "+smooth_steering"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
@@ -436,7 +436,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                let to = if act & RESET != 0 {
+                    super::extra::default_of(&super::extra::STARTS[i])
+                } else if back {
+                    (now + n - 1) % n
+                } else {
+                    (now + 1) % n
+                };
                 super::extra::set(s, i, to);
             }
             Some(Item::See) => {
@@ -1963,6 +1969,7 @@ pub(super) mod tests {
                 .env("LARP_MOUSE_INVERT_Y", "1")
                 .env("LARP_WHEEL_SCROLL_INVERT", "1")
                 .env("LARP_VEHICLE_AUTO_CENTER", "0")
+                .env_remove("LARP_SMOOTH_STEERING")
                 .output().unwrap();
             let _ = std::fs::remove_dir_all(dir);
             assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
@@ -1978,6 +1985,23 @@ pub(super) mod tests {
             opts: Vec::new(), menu: menu::Menu::default(), manager: None, live: false, applied: false,
         };
         check(&mut s, &path);
+    }
+
+    #[test]
+    fn steering_is_in_the_new_menu_and_updates_the_live_and_saved_values() {
+        use super::super::extra::{selection, start};
+        with_controls(b"smooth_steering = 0\n", |s, path| {
+            let i = start("smooth_steering").unwrap();
+            assert!(tabs(s).iter().any(|tab| rows(tab).contains(&Item::Start(i))));
+            for on in [true, false] {
+                let choice = usize::from(on);
+                set_to(s, Item::Start(i), choice);
+                assert!(selection(s, i).selected(choice));
+                assert_eq!(mouse::smooth_steering(), on);
+                let text = std::fs::read_to_string(path).unwrap();
+                assert_eq!(mouse::parse_ini_text(&text)["smooth_steering"], choice.to_string());
+            }
+        });
     }
 
     #[test]

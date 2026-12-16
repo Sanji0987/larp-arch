@@ -81,21 +81,32 @@ impl<'a> MakeWriter<'a> for FileSink {
     }
 }
 
+// The file layer ignores I/O errors by default. Warn once without entering
+// tracing again. Always release the file lock before touching stderr.
+fn file_io(action: impl FnOnce(&mut File) -> std::io::Result<()>) -> std::io::Result<()> {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let Some(lock) = LOG_FILE.get() else { return Ok(()) };
+    let result = {
+        let mut file = lock.lock().unwrap_or_else(|e| e.into_inner());
+        action(&mut file)
+    };
+    result.inspect_err(|error| {
+        WARNED.call_once(|| warn_file_error(error, &mut std::io::stderr()));
+    })
+}
+
+fn warn_file_error(error: &std::io::Error, stderr: &mut impl Write) {
+    let _ = writeln!(stderr, "larp: log file I/O failed, the log may be incomplete ({error})");
+}
+
 impl Write for FileWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(lock) = LOG_FILE.get() {
-            let mut file = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = file.write_all(buf);
-        }
+        file_io(|file| file.write_all(buf))?;
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        if let Some(lock) = LOG_FILE.get() {
-            let mut file = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = file.flush();
-        }
-        Ok(())
+        file_io(|file| file.flush())
     }
 }
 
@@ -150,7 +161,7 @@ pub fn log_to_file(default_path: &Path) -> Option<(PathBuf, bool)> {
     let (file, rotated) = match open_rotated(&target) {
         Ok(opened) => opened,
         Err(e) => {
-            eprintln!("larp: failed to open log file {}: {e}", target.display());
+            let _ = writeln!(std::io::stderr(), "larp: failed to open log file {}: {e}", target.display());
             return None;
         }
     };
