@@ -402,7 +402,7 @@ pub(crate) fn second() {
     } else {
         OVER.store(over, Ordering::Relaxed);
     }
-    if !wanted(over, tracing::enabled!(tracing::Level::DEBUG), now, WRITTEN.load(Ordering::Relaxed)) {
+    if !wanted(over, tracing::enabled!(tracing::Level::INFO), now, WRITTEN.load(Ordering::Relaxed)) {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
@@ -513,11 +513,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     ));
-    if over {
-        tracing::info!("{text}");
-    } else {
-        tracing::debug!("{text}");
-    }
+    tracing::info!("{text}");
 }
 
 /// The longest line of a report ([`continued`]), as the logging rule has

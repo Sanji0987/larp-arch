@@ -1649,7 +1649,7 @@ fn end_episode() {
     let took = ended.duration_since(e.began);
     if took >= Duration::from_secs(1) {
         let (from_blob, compiled) = super::blobs::in_play_counts();
-        tracing::debug!(
+        tracing::info!(
             frames_begun_meanwhile = crate::frame::current().saturating_sub(e.frame),
             first_frame = e.frame,
             s = format_args!("{:.1}", took.as_secs_f64()),
@@ -1689,7 +1689,7 @@ fn tell_episode() {
     e.told = Some(Instant::now());
     let workers = WORKERS.load(Ordering::Relaxed);
     let busy = BUSY.load(Ordering::Relaxed);
-    tracing::debug!(
+    tracing::info!(
         s = e.began.elapsed().as_secs(),
         first_frame = e.frame,
         frames_begun_meanwhile = crate::frame::current().saturating_sub(e.frame),
@@ -3791,7 +3791,7 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         let (from_blob, compiled) = super::blobs::in_play_counts();
-        tracing::debug!(
+        tracing::info!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
@@ -3825,6 +3825,7 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+        super::blobs::say("queue drained");
     }
 }
 
