@@ -115,6 +115,11 @@ const SENS_STEPS: &[f32] = &[
     0.20, 0.35, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00, 4.00, 5.00,
 ];
 
+/// Look sensitivity multipliers through a magnifying scope.
+const SCOPE_SENS_STEPS: &[f32] = &[
+    0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00, 1.25, 1.50,
+];
+
 /// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
 #[derive(Clone, Copy, Debug)]
 enum ControlRow {
@@ -123,6 +128,8 @@ enum ControlRow {
     Sensitivity,
     InvertY,
     WheelInvert,
+    ScopeZoom,
+    ScopeSensitivity,
     VehicleAutoCenter,
     KeyboardDriving,
     Bind(usize),
@@ -136,6 +143,8 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::Sensitivity,
         ControlRow::InvertY,
         ControlRow::WheelInvert,
+        ControlRow::ScopeZoom,
+        ControlRow::ScopeSensitivity,
         ControlRow::VehicleAutoCenter,
         ControlRow::KeyboardDriving,
     ];
@@ -325,6 +334,13 @@ fn nearest_sens_idx(sens: f32) -> usize {
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .map_or(4, |(i, _)| i)
+}
+
+fn nearest_scope_sens_idx(mult: f32) -> usize {
+    let off = |i: &usize| (SCOPE_SENS_STEPS[*i] - mult).abs();
+    (0..SCOPE_SENS_STEPS.len())
+        .min_by(|a, b| off(a).total_cmp(&off(b)))
+        .unwrap_or(0)
 }
 
 /// How long every key must be up after the import's file dialog closed.
@@ -695,10 +711,12 @@ fn control_choice_count(row: ControlRow) -> usize {
         ControlRow::Enabled
         | ControlRow::InvertY
         | ControlRow::WheelInvert
+        | ControlRow::ScopeZoom
         | ControlRow::KeyboardDriving
         | ControlRow::ResetDefaults => 2,
         ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
+        ControlRow::ScopeSensitivity => SCOPE_SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
     }
 }
@@ -713,6 +731,8 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
         ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
         ControlRow::InvertY => usize::from(mouse::look_invert_y()),
         ControlRow::WheelInvert => usize::from(mouse::wheel_invert()),
+        ControlRow::ScopeZoom => usize::from(mouse::scope_wheel_zoom()),
+        ControlRow::ScopeSensitivity => nearest_scope_sens_idx(mouse::scope_sensitivity()),
         ControlRow::VehicleAutoCenter => match mouse::vehicle_auto_center_mode() {
             mouse::AutoCenterMode::Off => 0,
             mouse::AutoCenterMode::Auto => 1,
@@ -743,7 +763,11 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
             mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)],
         )
         .to_owned(),
-        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert | ControlRow::KeyboardDriving => {
+        ControlRow::Enabled
+        | ControlRow::InvertY
+        | ControlRow::WheelInvert
+        | ControlRow::KeyboardDriving
+        | ControlRow::ScopeZoom => {
             control_on_off(idx).to_owned()
         }
         ControlRow::VehicleAutoCenter => match idx {
@@ -752,6 +776,9 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
             _ => larp_core::i18n::text("menu.choice.on").to_owned(),
         },
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
+        ControlRow::ScopeSensitivity => {
+            format!("{:.2}x", SCOPE_SENS_STEPS[idx.min(SCOPE_SENS_STEPS.len() - 1)])
+        }
         ControlRow::ResetDefaults => match idx {
             1 => profile_label(mouse::Profile::Classic).to_owned(),
             _ => larp_core::i18n::text("controls.cancel").to_owned(),
@@ -835,6 +862,25 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                 );
                 let log = format!("Invert wheel scroll -> {} ({file})", if on { "on" } else { "off" });
                 (ui, log)
+            })
+        }
+        ControlRow::ScopeZoom => {
+            let on = idx != 0;
+            mouse::set_scope_wheel_zoom(on).map(|p| {
+                format!(
+                    "Wheel zooms scopes -> {} ({})",
+                    if on { "on" } else { "off" },
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                )
+            })
+        }
+        ControlRow::ScopeSensitivity => {
+            let mult = SCOPE_SENS_STEPS[idx.min(SCOPE_SENS_STEPS.len() - 1)];
+            mouse::set_scope_sensitivity(mult).map(|p| {
+                format!(
+                    "Scope sensitivity -> {mult:.2}x ({})",
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                )
             })
         }
         ControlRow::VehicleAutoCenter => {
@@ -1159,6 +1205,18 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             on_off(mouse::wheel_invert()),
             "menu.when.now",
             text("controls.about.invert_wheel"),
+        ),
+        ControlRow::ScopeZoom => (
+            "Wheel zooms scopes",
+            on_off(mouse::scope_wheel_zoom()),
+            "now",
+            "Aiming through a sniper or marksman scope: wheel up zooms in, wheel down zooms out.",
+        ),
+        ControlRow::ScopeSensitivity => (
+            "Scope sensitivity",
+            format!("{:.2}x", mouse::scope_sensitivity()),
+            "now",
+            "Sniper and marksman scopes only. Higher zoom is already slower; this scales every zoom level.",
         ),
         ControlRow::VehicleAutoCenter => (
             text("controls.vehicle_auto_center.label"),

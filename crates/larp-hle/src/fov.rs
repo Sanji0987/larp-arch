@@ -45,6 +45,18 @@ const WIDEST_VERTICAL: f32 = 130.0;
 /// The time constant of the change from one view's factor to another's.
 const EASE_SECONDS: f32 = 0.15;
 
+/// The title's own view of the last frame, before any widening, `f32` bits.
+static TITLE_VIEW: AtomicU32 = AtomicU32::new(0);
+
+/// The title's field of view now, vertical degrees; `None` before the first
+/// frame (or on another build). A weapon's scope shows as a narrow one.
+pub fn title_view() -> Option<f32> {
+    match TITLE_VIEW.load(Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
 /// The horizontal degrees chosen for each view, `f32` bits; 0 the title's.
 static CHOSEN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
@@ -151,6 +163,7 @@ unsafe extern "C" fn making_viewport(regs: *mut Regs) {
     let at = (frame + FRAME_FOV) as *mut f32;
     // SAFETY: the call's second argument, the title's local copy of the camera frame.
     let fov = unsafe { at.read_unaligned() };
+    TITLE_VIEW.store(fov.to_bits(), Ordering::Relaxed);
     if let Ok(made) = std::panic::catch_unwind(|| adjusted(fov))
         && made != fov
     {

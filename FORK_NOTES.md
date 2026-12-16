@@ -11,10 +11,12 @@
 
 - **Upstream:** `upstream`. Development and review happen on `the upstream repository`;
   `the upstream repository` mirrors the same `main`.
-- **Upstream base:** `main` at `9344c6e` (2026-12-11).
-- **Fork delta:** a short stack of commits on top of that base (`git log --oneline 9344c6e..HEAD`):
-  four Wine survival fixes, one release-telemetry commit, the fork's mouse & keyboard commits, three
-  upstream PRs carried until upstream merges them, and tooling/docs. Section 2 lists them.
+- **Upstream base:** `main` at `2447376` (2026-12-11; the previous base was `9344c6e`).
+- **Fork delta:** a short stack of commits on top of that base (`git log --oneline 2447376..HEAD`):
+  four Wine survival fixes, one release-telemetry commit, the fork's mouse & keyboard commits, five
+  upstream PRs carried until upstream merges them, and tooling/docs. Section 2 lists them. Re-based from
+  `9344c6e` with two test merges: the turn-limit test beside upstream's render-phase test, and `#4872`'s
+  focus retake beside upstream's pad map-cursor ownership (`#4276`; its tests use `INPUT_TEST_LOCK`).
 - **Zero another fork cross-ports.** Nothing is ported from another fork or any other fork. These come straight from
   upstream and must not be re-applied here:
   - Classic PC as the default controls profile (`#2471`) and the direct 1:1 mouse camera (`1cb294f`).
@@ -25,14 +27,16 @@
   `LARP_VKD3D_APP_CACHE`), VRAM-pressure texture drop (`LARP_CARD_BUDGET_MB`), live commit mem-guard,
   shared shader code-table pool, Wayland cursor mouse source; `#3527`'s follow-up `7bc04c0` (a per-button
   state rewrite that predates upstream's held/pressed word; the fork guards the same race in one line).
-- **Snapshots (local branches, never rewritten):** `backup/20261208-9b3d8db` (the `9b3d8db` sync, which
+- **Snapshots (never rewritten):** tag `good/20261211-dd55ec8` (the same stack on `9344c6e`, approved in play;
+  compare new builds against it), tag `good/20261211-smooth30` (`0620141`, the last build on `d964563`,
+  which played very well), `backup/20261208-9b3d8db` (the `9b3d8db` sync, which
   played worse than the build before it), `backup/pre-9b3d8db-sync` (`0620141`, on `d964563`),
   `backup/pre-clean-upstream-sync` (`0c350e1`), `backup/pre-v1.1.9-sync` (`9de9f6c`),
   `backup/pre-v1.1.6-sync` (`cbf8a56`).
 
 ---
 
-## 2. Fork Commits (on top of `9344c6e`)
+## 2. Fork Commits (on top of `2447376`)
 
 ### Wine survival fixes (4)
 
@@ -96,10 +100,15 @@ on every platform, in a form both compilers accept.
     mouse turns are not clipped and DLSS / frame generation get true motion. `LARP_TURN_LIMIT=1` keeps it.
 14. **`#4872`** — takes the mouse back after the map, F10 or a focus loss without needing a mouse move.
 15. **`#3527`** (first commit) — lets go of mouse buttons whose up message the window never got.
+16. **`#3931`** — the mouse wheel zooms sniper and marksman scopes (D-pad Up / Down, one press a notch, at
+    most 3 waiting); `scroll_scope_zoom` in `controls.ini` / F10. Re-fitted to upstream's wheel code: through
+    a zooming scope the wheel goes to the zoom queue, everywhere else upstream's notch presses are unchanged.
+17. **`#3932`** (its last commit; the other two are upstream or `#3931`) — scopes turn slower the more they
+    magnify; `scope_sensitivity` scales every zoom level. Both F10 rows use upstream's settings stores.
 
 ### Tooling & docs
 
-16. `scripts/build-cachyos.sh`, `FORK_NOTES.md`, `INDEX.md`, and the docs rows for the fork's defaults.
+18. `scripts/build-cachyos.sh`, `FORK_NOTES.md`, `INDEX.md`, and the docs rows for the fork's defaults.
 
 ---
 
