@@ -11,11 +11,15 @@
 
 - **Upstream:** `upstream`. Development and review happen on `the upstream repository`;
   `the upstream repository` mirrors the same `main`.
-- **Upstream base:** `main` at `2447376` (2026-12-11; the previous base was `9344c6e`).
-- **Fork delta:** a short stack of commits on top of that base (`git log --oneline 2447376..HEAD`):
-  four Wine survival fixes, one release-telemetry commit, the fork's mouse & keyboard commits, five
-  upstream PRs carried until upstream merges them, and tooling/docs. Section 2 lists them. Re-based from
-  `9344c6e` with two test merges: the turn-limit test beside upstream's render-phase test, and `#4872`'s
+- **Upstream base:** `main` at `c04fc84d` (2026-12-12; the previous bases were `2447376` and `9344c6e`).
+- **Fork delta:** a short stack of commits on top of that base (`git log --oneline c04fc84d..HEAD`):
+  three Wine survival fixes, one release-telemetry commit, the fork's mouse & keyboard commits, five
+  upstream PRs carried until upstream merges them, the depth of field row, `#2563`'s density sliders, and
+  tooling/docs. Section 2 lists them. The `c04fc84d` re-base dropped two fixes upstream now has (the
+  16 GiB Wine alias-pool threshold and `WS_POPUP` borderless, `#4195`) and merged three spots: upstream's
+  soft-trigger test beside the fork's mouse tests, the scope zoom after upstream's soft trigger
+  (`#5656`) in `mnk_pad`, and the logging commit's `on_wine` re-export, which upstream now makes itself.
+  The `9344c6e` re-base had put the turn-limit test beside upstream's render-phase test and `#4872`'s
   focus retake beside upstream's pad map-cursor ownership (`#4276`; its tests use `INPUT_TEST_LOCK`).
 - **Zero another fork cross-ports.** Nothing is ported from another fork or any other fork. These come straight from
   upstream and must not be re-applied here:
@@ -27,8 +31,10 @@
   `LARP_VKD3D_APP_CACHE`), VRAM-pressure texture drop (`LARP_CARD_BUDGET_MB`), live commit mem-guard,
   shared shader code-table pool, Wayland cursor mouse source; `#3527`'s follow-up `7bc04c0` (a per-button
   state rewrite that predates upstream's held/pressed word; the fork guards the same race in one line).
-- **Snapshots (never rewritten):** tag `good/20261211-dd55ec8` (the same stack on `9344c6e`, approved in play;
-  compare new builds against it), tag `good/20261211-smooth30` (`0620141`, the last build on `d964563`,
+- **Snapshots (never rewritten):** tag `good/20261211-3571cec` (the stack with items 19–21 on `2447376`,
+  the best build in play so far; compare new builds against it), tag `good/20261211-dd55ec8` (the stack on
+  `9344c6e`, approved in play), branch `backup/main-20261211-c601a92` (`main` before it moved to the
+  `2447376` build), tag `good/20261211-smooth30` (`0620141`, the last build on `d964563`,
   which played very well), `backup/20261208-9b3d8db` (the `9b3d8db` sync, which
   played worse than the build before it), `backup/pre-9b3d8db-sync` (`0620141`, on `d964563`),
   `backup/pre-clean-upstream-sync` (`0c350e1`), `backup/pre-v1.1.9-sync` (`9de9f6c`),
@@ -36,13 +42,13 @@
 
 ---
 
-## 2. Fork Commits (on top of `2447376`)
+## 2. Fork Commits (on top of `c04fc84d`)
 
-### Wine survival fixes (4)
+### Wine survival fixes (3 here, plus item 19)
 
-Each is a single, self-contained commit with its own unit test. Fixes 2–4 are gated on `on_wine()`, so
-native Windows behaviour is unchanged (`CONTRIBUTING.md` Rule 2); fix 1 changes the helper shader source
-on every platform, in a form both compilers accept.
+Each is a single, self-contained commit with its own unit test. Fix 4 is gated on `on_wine()`, so
+native Windows behaviour is unchanged (`CONTRIBUTING.md` Rule 2); fixes 1 and 19 change shader source on
+every platform, in a form both compilers accept. Fixes 2 and 3 are upstream now and were dropped.
 
 1. **`fix(gpu/rt)` — Wine-native RT helper shaders** (`crates/larp-gpu/src/rt.rs`).
    `DECODE`, `POSITIONS`, `INSTANCES` and `TRIANGLES` use `StructuredBuffer<uint>` /
@@ -51,16 +57,14 @@ on every platform, in a form both compilers accept.
    in `DECODE` and `POSITIONS` (`c5f9a1d`) are kept; only the buffer accesses changed. The buffers are root
    descriptors, where a structured `uint` buffer is valid. Not Wine-gated.
    Test: `all_rt_and_host_helper_shaders_compile_under_d3dcompile` (runs a real `D3DCompile`).
-2. **`fix(gpu/cardmem)` — 16 GiB alias-pool sharing threshold under Wine** (`crates/larp-gpu/src/cardmem.rs`).
-   Host memory sharing for the alias pool applies below a 16 GiB budget under Wine/Proton (10 GiB on
-   native Windows, unchanged). The decision is logged once at `info`; `LARP_ALIAS_SHARE` still overrides
-   (upstream's parser). Test: `share_threshold_tests`.
-3. **`fix(gpu/host)` — Wine borderless fullscreen** (`crates/larp-gpu/src/host.rs`).
-   Under Wine, borderless sets `WS_POPUP` when stripping `WS_OVERLAPPEDWINDOW`; restoring keeps the live
-   `WS_VISIBLE` bit. Test: `fullscreen_style_tests`.
+2. *(dropped in the `c04fc84d` re-base)* The 16 GiB alias-pool sharing threshold under Wine: upstream's
+   `share_under(wine)` in `cardmem.rs` has the same 16 GiB line.
+3. *(dropped in the `c04fc84d` re-base)* `WS_POPUP` borderless fullscreen under Wine: merged upstream as
+   `#4195`.
 4. **`feat(logging)` — rotated `larp.log` and default `stalls.log`**
-   (`crates/larp-core/src/logging.rs`, `crates/larp-gpu/src/stall.rs`, `apps/larp/src/run.rs`, re-exports
-   in both `lib.rs`, `docs/environment-variables.md`). Under Wine, `tracing` output is mirrored to
+   (`crates/larp-core/src/logging.rs`, `crates/larp-gpu/src/stall.rs`, `apps/larp/src/run.rs`, the
+   `set_stall_log_dir` re-exports in both `lib.rs`, `docs/environment-variables.md`; `on_wine` is
+   upstream's, from `larp_core::wine`). Under Wine, `tracing` output is mirrored to
    `<data_dir>/larp.log` (the previous run rotates to `larp.log.old`; if rotation fails the file is
    appended to). `LARP_LOG_FILE=<path>` overrides, `0`/`off`/`none` disables. `stalls.log` falls back to
    the data directory when `LARP_DATA_DIR` is unset. Tests: `logging::file_tests`.
@@ -109,6 +113,21 @@ on every platform, in a form both compilers accept.
 ### Tooling & docs
 
 18. `scripts/build-cachyos.sh`, `FORK_NOTES.md`, `INDEX.md`, and the docs rows for the fork's defaults.
+
+### Added in the `2447376` build (`good/20261211-3571cec`), carried since
+
+19. **`fix(gpu/overlay)` — the F10/F9 menu blend pass under Wine** (`crates/larp-gpu/src/overlay.rs`): the
+    pass read a `ByteAddressBuffer` and embedded `[RootSignature(...)]`, which Wine's vkd3d-shader compiler
+    cannot build, so it failed with `E_FAIL` and the menu was drawn solid. Now a `StructuredBuffer<uint>`
+    read and a root signature made from parameters; a D3DCompile test runs under Wine.
+20. **`feat(screenfx)` — a Depth of field row** (experimental, `depth_of_field` in F10 / `settings.ini`, on by
+    default): off gives the time of day's f-number full weight over the camera's (index 0x298 = 1) and makes
+    it f/1000 (`postfx_dof_fnumber`, 0x29b) for the builder's call, then puts both back. Focus planes a
+    camera sets itself stay. Not yet watched in game.
+21. **`#2563`** (crowd and traffic only) — live crowd and traffic density sliders (F10 → Performance,
+    `crowd_density` / `traffic_density`, `LARP_CROWD_DENSITY` / `LARP_TRAFFIC_DENSITY`, 0–150 %, 100 % by
+    default) through five detours of the title's density getters. Its draw-distance slider is left out (it
+    reworks the settings apply path upstream has changed since). Translations from the PR.
 
 ---
 

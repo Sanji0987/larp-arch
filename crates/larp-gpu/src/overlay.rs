@@ -811,12 +811,17 @@ mod blend {
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::core::s;
 
-    use crate::host::{Host, transition};
+    use crate::host::{Host, root_param_constants, root_param_descriptor, root_signature_from_params, transition};
 
+    // Written for both compilers `D3DCompile` may be: Microsoft's and, under
+    // Wine, vkd3d-shader's, which has no `ByteAddressBuffer` methods and
+    // drops an embedded `[RootSignature(...)]` (the pass then failed with
+    // E_FAIL there and the menu was drawn solid). The picture is read as
+    // words through a root SRV, and the root signature is made in [`pass`]:
+    // 8 constants at b0, the picture at t0.
     const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
 cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
-ByteAddressBuffer picture : register(t0);
+StructuredBuffer<uint> picture : register(t0);
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
 static const float3x3 BT709_TO_BT2020 = {
@@ -824,16 +829,15 @@ static const float3x3 BT709_TO_BT2020 = {
     0.0690973, 0.9195404, 0.0113623,
     0.0163914, 0.0880133, 0.8955953,
 };
-[RootSignature(RS)]
 float4 corner(uint i : SV_VertexID) : SV_Position {
     return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
 }
-[RootSignature(RS)]
 float4 shade(float4 at : SV_Position) : SV_Target {
     // Kept inside the picture: helper lanes past its edge must not read
     // outside the buffer (a root view has no bounds check).
     uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
-    uint word = picture.Load(p.y * pitch + p.x * 4);
+    // The pitch is the picture's width in bytes, a whole number of words.
+    uint word = picture[(p.y * pitch + p.x * 4) >> 2];
     float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
     if (linear_light != 0) {
         float3 lo = c.rgb / 12.92;
@@ -866,8 +870,10 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             let made = || -> windows::core::Result<Pass> {
                 let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
                 let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
-                // SAFETY: the root signature is inside the pixel shader.
-                let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
+                let root = root_signature_from_params(
+                    &host.device,
+                    &[root_param_constants(0, 8), root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0)],
+                )?;
                 Ok(Pass { root, vs, ps, made: Mutex::default() })
             };
             made().inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, the menu is drawn solid")).ok()
@@ -984,6 +990,27 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
         true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use windows::core::s;
+
+        use super::SOURCE;
+
+        #[test]
+        fn the_blend_pass_avoids_what_wines_compiler_lacks() {
+            assert!(!SOURCE.contains("ByteAddressBuffer"));
+            assert!(!SOURCE.contains("RootSignature"));
+            assert!(!SOURCE.contains(".Load("));
+        }
+
+        /// Under Wine this is vkd3d-shader's compiler, the one the game runs with.
+        #[test]
+        fn the_blend_pass_compiles_under_d3dcompile() {
+            crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).expect("corner (vs_5_1)");
+            crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1")).expect("shade (ps_5_1)");
+        }
     }
 }
 

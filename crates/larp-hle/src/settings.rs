@@ -295,6 +295,18 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// A density's value from its variable: a percentage (`50%`) or a factor
+/// (`0.5`), within `min..=max`.
+fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
+    let t = text.trim();
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        t.parse::<f64>().ok()?
+    };
+    (v.is_finite() && (min..=max).contains(&v)).then_some(v)
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting, rejected: &mut Vec<String>) -> Option<(String, f64)> {
     let var = s.env?;
@@ -399,8 +411,10 @@ fn env_with(
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
+        | Target::DepthOfField
         | Target::WeatherFix
         | Target::AntiLag2 => switch_value(&text),
+        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
@@ -477,8 +491,12 @@ fn env_values(s: &Setting) -> String {
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
+        | Target::DepthOfField
         | Target::WeatherFix
         | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::CrowdDensity | Target::TrafficDensity => {
+            format!("{}, or a percentage from 0% to 150% or a number from 0 to 1.5", names())
+        }
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
@@ -527,8 +545,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
+        Target::DepthOfField => crate::screenfx::set(crate::screenfx::Effect::DepthOfField, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -588,11 +609,14 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
         Target::Language
         | Target::FirstPerson
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
+        | Target::DepthOfField
         | Target::HdrOutput
         | Target::HdrPaperWhite
         | Target::HdrPeakNits
@@ -1272,11 +1296,14 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::DepthOfField
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
             | Target::Fov(_)
-            | Target::Language | Target::DrawScale => None,
+            | Target::Language | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity => None,
         }
     }
 }
@@ -1327,11 +1354,14 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::DepthOfField
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
             | Target::Fov(_)
-            | Target::Language | Target::DrawScale => {}
+            | Target::Language | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity => {}
         }
     }
 }
@@ -1622,8 +1652,9 @@ mod tests {
 
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
-        env_values, env_with, file, get, hand_over, legacy_ui_size, lod_hold, lod_say, menu, parse, put,
-        apply_draw_scale, lod_want_value, render_scale, scaled_draw_value, state, test_globals,
+        apply_draw_scale, env_values, env_with, file, get, hand_over, legacy_ui_size, lod_hold, lod_say,
+        lod_want_value, menu, parse, parse_scale_env, put, render_scale, scaled_draw_value, state,
+        test_globals,
     };
 
     // The strength the layer uses where none is set is one the menu offers,
@@ -2195,7 +2226,7 @@ mod tests {
 
     #[test]
     fn the_effect_rows_and_motion_blur_have_no_variable() {
-        for key in ["vignette", "film_grain", "lens_flares", "motion_blur"] {
+        for key in ["vignette", "film_grain", "lens_flares", "depth_of_field", "motion_blur"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(def.env, None, "{key}");
             assert!(env(def, &mut Vec::new()).is_none(), "{key}");
@@ -2272,7 +2303,7 @@ mod tests {
     fn the_effect_and_hdr_rows_are_at_default_in_a_new_settings_file() {
         // Nothing is asked of the title or the layer until a player says so.
         let file = file::File::parse(&file::default_text());
-        for key in ["vignette", "film_grain", "lens_flares", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
+        for key in ["vignette", "film_grain", "lens_flares", "depth_of_field", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             let entry = file.entries().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is not in the file"));
             assert_eq!(parse(def, entry.value), Some(None), "{key} = {}", entry.value);
@@ -2570,5 +2601,20 @@ mod tests {
             resolution_from_env(&[("LARP_NATIVE_OUTPUT", Some("junk"))]),
             None
         );
+    }
+
+    #[test]
+    fn parse_scale_env_accepts_percent_and_float_and_rejects_out_of_range() {
+        assert_eq!(parse_scale_env("50%", 0.20, 1.50), Some(0.5));
+        assert_eq!(parse_scale_env(" 125 % ", 0.20, 1.50), Some(1.25));
+        assert_eq!(parse_scale_env("0.75", 0.20, 1.50), Some(0.75));
+        assert_eq!(parse_scale_env("0%", 0.20, 1.50), None);
+        assert_eq!(parse_scale_env("0%", 0.0, 1.50), Some(0.0));
+        assert_eq!(parse_scale_env("1.5", 0.0, 1.50), Some(1.5));
+        assert_eq!(parse_scale_env("200%", 0.0, 1.50), None);
+        assert_eq!(parse_scale_env("2", 0.20, 1.50), None);
+        assert_eq!(parse_scale_env("-0.5", 0.0, 1.50), None);
+        assert_eq!(parse_scale_env("NaN", 0.0, 1.50), None);
+        assert_eq!(parse_scale_env("abc", 0.0, 1.50), None);
     }
 }
