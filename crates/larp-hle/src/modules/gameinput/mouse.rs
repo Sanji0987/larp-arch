@@ -2054,6 +2054,24 @@ pub(crate) fn set_wheel_invert(on: bool) -> Result<PathBuf, String> {
     })
 }
 
+/// Whether smooth keyboard steering is on (`smooth_steering`, F10 → Controls).
+pub(crate) fn smooth_steering() -> bool {
+    let _ = load_config();
+    smooth_steering_ms().is_some()
+}
+
+/// Switches smooth keyboard steering at once and saves it as `smooth_steering`:
+/// `1` (upstream's 120 ms ramp) or `0`.
+pub(crate) fn set_smooth_steering(on: bool) -> Result<PathBuf, String> {
+    let path = mutate_and_save(|s| {
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("smooth_steering".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "smooth_steering", &[], val);
+    })?;
+    set_smooth_steering_ms(on.then_some(DEFAULT_STEERING_RAMP_MS));
+    Ok(path)
+}
+
 pub(crate) fn scope_wheel_zoom() -> bool {
     let _ = load_config();
     SCOPE_WHEEL_ZOOM.load(Ordering::Relaxed)
@@ -9405,6 +9423,13 @@ mod tests {
             prev = cur;
         }
         assert!(prev > 0.98, "holding key should reach near full lock: {prev}");
+    }
+
+    #[test]
+    fn the_f10_smooth_steering_row_writes_what_the_parser_reads() {
+        // `set_smooth_steering` saves `1` or `0`: on is upstream's 120 ms ramp, off is none.
+        assert_eq!(parse_smooth_steering_ms("1"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("0"), None);
     }
 
     #[test]
