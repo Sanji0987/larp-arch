@@ -57,9 +57,42 @@ const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
 /// `camBaseDirector::m_RenderState` (`0=rendering, 1=in, 2=out, 3=not rendering`; `0x1401a1f1c`, `0x1420096c3`).
 const CAM_DIR_RENDER_STATE_OFF: u64 = 0x258;
 const CAM_DIR_PAUSED_OFF: u64 = 0x25e;
-/// In `auto` mode, hold the vehicle camera free for 1.5 s after mouse motion,
-/// then let the title smoothly auto-center behind the vehicle.
-const AUTO_CENTER_IDLE_DELAY_US: u64 = 1_500_000;
+/// In `auto` mode the vehicle camera is held free for this long after the
+/// mouse last moved it, then the title auto-centers it behind the vehicle
+/// with its own glide. 3 s: twice the 1.5 s it was, which turned the view
+/// back while the player was still looking round.
+/// `LARP_VEHICLE_AUTO_CENTER_DELAY_MS` says another ([`auto_center_delay_us`]).
+const DEFAULT_AUTO_CENTER_DELAY_MS: u64 = 3_000;
+/// The bounds of `LARP_VEHICLE_AUTO_CENTER_DELAY_MS`.
+const AUTO_CENTER_DELAY_MS_RANGE: std::ops::RangeInclusive<u64> = 250..=15_000;
+
+/// `LARP_VEHICLE_AUTO_CENTER_DELAY_MS`'s value as the hold in milliseconds:
+/// [`DEFAULT_AUTO_CENTER_DELAY_MS`] when unset or not a number, held inside
+/// [`AUTO_CENTER_DELAY_MS_RANGE`].
+fn parse_auto_center_delay_ms(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_AUTO_CENTER_DELAY_MS)
+        .clamp(*AUTO_CENTER_DELAY_MS_RANGE.start(), *AUTO_CENTER_DELAY_MS_RANGE.end())
+}
+
+/// The hold of `auto` mode in microseconds (read once).
+fn auto_center_delay_us() -> u64 {
+    static DELAY_US: LazyLock<u64> = LazyLock::new(|| {
+        parse_auto_center_delay_ms(std::env::var("LARP_VEHICLE_AUTO_CENTER_DELAY_MS").ok().as_deref()) * 1_000
+    });
+    *DELAY_US
+}
+
+/// `auto` mode's name for the menu, with its hold: `auto (3s)`, `auto (4.5s)`.
+pub fn auto_center_auto_label() -> String {
+    auto_label(auto_center_delay_us())
+}
+
+fn auto_label(delay_us: u64) -> String {
+    let tenths = (delay_us + 50_000) / 100_000;
+    if tenths % 10 == 0 { format!("auto ({}s)", tenths / 10) } else { format!("auto ({}.{}s)", tenths / 10, tenths % 10) }
+}
 
 const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
@@ -98,7 +131,7 @@ static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The image is build 1.0.2.1 and its base is known: the seat can be read.
 static BUILD_OK: AtomicBool = AtomicBool::new(false);
-static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
+static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(mouse::DEFAULT_AUTO_CENTER as u8);
 static LAST_MOUSE_MOVE_US: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -106,7 +139,7 @@ fn now_us() -> u64 {
     START.elapsed().as_micros() as u64 + 1
 }
 
-/// Records live mouse motion for `vehicle_auto_center = auto` (1.5 s hold).
+/// Records live mouse motion for `vehicle_auto_center = auto` (its hold starts again).
 pub fn note_mouse_motion() {
     if AC_HOOKED.load(Ordering::Relaxed)
         && AUTO_CENTER_MODE.load(Ordering::Relaxed) == AutoCenterMode::Auto as u8
@@ -120,19 +153,17 @@ pub fn auto_center_hook_active() -> bool {
     AC_HOOKED.load(Ordering::Relaxed)
 }
 
-fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64) -> bool {
+fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64, delay_us: u64) -> bool {
     match mode {
         AutoCenterMode::Off => true,
         AutoCenterMode::On => false,
-        AutoCenterMode::Auto => {
-            last_move_us != 0 && now.saturating_sub(last_move_us) < AUTO_CENTER_IDLE_DELAY_US
-        }
+        AutoCenterMode::Auto => last_move_us != 0 && now.saturating_sub(last_move_us) < delay_us,
     }
 }
 
 fn should_bypass_auto_center() -> bool {
     let mode = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed));
-    should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us())
+    should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us(), auto_center_delay_us())
 }
 
 /// Updates the live vehicle camera auto-center mode (used by `F10 -> Controls`).
@@ -825,23 +856,32 @@ mod tests {
     }
 
     #[test]
-    fn auto_center_mode_delays_for_1_5s_and_cycles() {
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
-        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
+    fn auto_center_mode_holds_for_its_delay_and_cycles() {
+        let delay = DEFAULT_AUTO_CENTER_DELAY_MS * 1_000;
+        assert_eq!(delay, 3_000_000, "twice the 1.5 s it was");
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200, delay));
+        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000, delay));
         // Auto mode: no mouse motion yet -> allow centering.
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000));
-        // Within 1.5 s of mouse motion -> hold camera free.
-        assert!(should_bypass_auto_center_at(
-            AutoCenterMode::Auto,
-            1_000_000,
-            2_499_999
-        ));
-        // At/after 1.5 s idle -> smoothly auto-center.
-        assert!(!should_bypass_auto_center_at(
-            AutoCenterMode::Auto,
-            1_000_000,
-            2_500_000
-        ));
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000, delay));
+        // Within the delay of mouse motion -> hold camera free (1.5 s after it too, now).
+        assert!(should_bypass_auto_center_at(AutoCenterMode::Auto, 1_000_000, 2_500_000, delay));
+        assert!(should_bypass_auto_center_at(AutoCenterMode::Auto, 1_000_000, 3_999_999, delay));
+        // At/after the delay idle -> the title auto-centers.
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 1_000_000, 4_000_000, delay));
+        // Another delay is another hold.
+        assert!(should_bypass_auto_center_at(AutoCenterMode::Auto, 1_000_000, 5_000_000, 4_500_000));
+        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 1_000_000, 5_500_000, 4_500_000));
+
+        // The delay asked for: milliseconds, the default when unset or unreadable, bounded.
+        assert_eq!(parse_auto_center_delay_ms(None), 3_000);
+        assert_eq!(parse_auto_center_delay_ms(Some("")), 3_000);
+        assert_eq!(parse_auto_center_delay_ms(Some("soon")), 3_000);
+        assert_eq!(parse_auto_center_delay_ms(Some(" 4500 ")), 4_500);
+        assert_eq!(parse_auto_center_delay_ms(Some("1")), 250);
+        assert_eq!(parse_auto_center_delay_ms(Some("999999")), 15_000);
+        assert_eq!(auto_label(3_000_000), "auto (3s)");
+        assert_eq!(auto_label(4_500_000), "auto (4.5s)");
+        assert_eq!(auto_label(250_000), "auto (0.3s)");
         AUTO_CENTER_MODE.store(AutoCenterMode::On as u8, Ordering::SeqCst);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
