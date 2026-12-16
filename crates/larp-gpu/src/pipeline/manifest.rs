@@ -213,6 +213,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // tiers on existing allocations; resource and PSO descriptions stay equal.
     "LARP_RESIDENCY_PRIORITY",
     "LARP_RESIDENCY_ALIAS_POOL",
+    // Placed-buffer heap making (`heaps`): who makes a heap, not what is in it.
+    "LARP_HEAP_ONE_MAKER",
     // HLE working-set accounting (`xmem`) and movie-skip hooks (`bink`): never
     // reach GPU pipeline creation or shader translation.
     "LARP_TITLE_MEMORY",
@@ -1316,6 +1318,8 @@ mod tests {
             ("LARP_RESIDENCY_PRIORITY", "1"),
             ("LARP_RESIDENCY_ALIAS_POOL", "0"),
             ("LARP_RESIDENCY_ALIAS_POOL", "1"),
+            ("LARP_HEAP_ONE_MAKER", "0"),
+            ("LARP_HEAP_ONE_MAKER", "1"),
             ("LARP_TITLE_MEMORY", "process"),
             ("LARP_TITLE_MEMORY", "title"),
             ("LARP_SKIP_INTRO", "0"),

@@ -48,10 +48,20 @@
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
+//!
+//! **One heap made at a time** (`LARP_HEAP_ONE_MAKER`, on by default). A
+//! kind's heap is made by one thread at a time: the others short of room
+//! meanwhile wait for it and look again, as one heap holds the pieces of
+//! several. Threads short of room at once (the DirectStorage workers at a
+//! scene change, a dozen of them) each made a heap of their own: a dozen
+//! heaps of 128 MiB where one or two were needed, which the driver makes one
+//! after another while every other allocation of the process waits behind
+//! them, and which were released again once their few pieces came back.
+//! The idea is larp-vk's (`fb7d9710`), fitted here to the growth cooldown.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -234,6 +244,9 @@ struct Pool<T = ID3D12Heap> {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap<T>>>,
     creation: HeapCreation,
+    /// A thread is making a heap of this kind (module comment, "One heap
+    /// made at a time"); only ever set while that is on.
+    making: bool,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
@@ -242,11 +255,21 @@ unsafe impl Send for Pool {}
 enum HeapRequest<T> {
     Existing(T, usize, u64),
     Grow(u64),
+    /// Another thread is making this kind's heap: wait for it and ask again.
+    Wait,
 }
 
 impl<T: Clone> Pool<T> {
     /// Take an existing fit before consulting the growth cooldown.
+    #[cfg(test)]
     fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
+        self.request_as(len, now, false)
+    }
+
+    /// [`Pool::request`], and with `one_maker` a take short of room while
+    /// another thread makes this kind's heap waits for it ([`HeapRequest::Wait`])
+    /// instead of making one too; a take that begins a making marks it.
+    fn request_as(&mut self, len: u64, now: impl FnOnce() -> Instant, one_maker: bool) -> Option<HeapRequest<T>> {
         let fullest = self
             .heaps
             .iter()
@@ -263,13 +286,101 @@ impl<T: Clone> Pool<T> {
             h.free.take(at, n, len);
             return Some(HeapRequest::Existing(h.heap.clone(), i, at));
         }
-        self.creation.begin(now).map(HeapRequest::Grow)
+        if one_maker && self.making {
+            return Some(HeapRequest::Wait);
+        }
+        let grow = self.creation.begin(now).map(HeapRequest::Grow);
+        if one_maker && grow.is_some() {
+            self.making = true;
+        }
+        grow
     }
 }
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new(
-    [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; 4],
+    [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0), making: false } }; 4],
 );
+
+/// Signalled when a making of some kind's heap ends, made or not ([`Making`]).
+static HEAP_MADE: Condvar = Condvar::new();
+
+/// Heaps made, takes that waited for another thread's making, and of those
+/// the ones then served from a heap (module comment, "One heap made at a
+/// time"), since the start.
+static ONE_MAKER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether a kind's heap is made by one thread at a time
+/// (`LARP_HEAP_ONE_MAKER`, on unless an off word), read once and said once.
+fn one_maker() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::asked("LARP_HEAP_ONE_MAKER") != Some(false);
+        tracing::info!(
+            on,
+            "placed buffers: a kind's 128 MiB heap is made by one thread at a time, takes short of room meanwhile \
+             wait for it (LARP_HEAP_ONE_MAKER=0: each makes its own, as before); counts in the session watch line"
+        );
+        on
+    })
+}
+
+/// A take of `len` bytes of kind `kind` in `table` ([`Pool::request_as`]),
+/// waiting on `made` while another thread makes the kind's heap and asking
+/// again then: a piece, a heap to make (marked as being made when
+/// `one_maker`), or `None` (growth paused or refused). Never
+/// [`HeapRequest::Wait`].
+fn claim<T: Clone>(
+    table: &Mutex<[Pool<T>; 4]>,
+    made: &Condvar,
+    kind: usize,
+    len: u64,
+    one_maker: bool,
+) -> Option<HeapRequest<T>> {
+    let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
+    let mut waited = false;
+    loop {
+        match pools[kind].request_as(len, Instant::now, one_maker) {
+            Some(HeapRequest::Wait) => {
+                if !waited {
+                    waited = true;
+                    ONE_MAKER[1].fetch_add(1, Ordering::Relaxed);
+                }
+                pools = made.wait(pools).unwrap_or_else(|e| e.into_inner());
+            }
+            other => {
+                if waited && matches!(other, Some(HeapRequest::Existing(..))) {
+                    ONE_MAKER[2].fetch_add(1, Ordering::Relaxed);
+                }
+                return other;
+            }
+        }
+    }
+}
+
+/// A making begun by [`claim`]: when dropped, however the maker leaves (a
+/// heap made, a refusal, an unwind), the kind is no longer being made and
+/// the takes waiting for it look again. Dropped with no lock of `table` held.
+struct Making<'a, T> {
+    table: &'a Mutex<[Pool<T>; 4]>,
+    made: &'a Condvar,
+    kind: usize,
+}
+
+impl<T> Drop for Making<'_, T> {
+    fn drop(&mut self) {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())[self.kind].making = false;
+        self.made.notify_all();
+    }
+}
+
+/// [`ONE_MAKER`]: heaps made, takes that waited, of those served.
+pub(crate) fn one_maker_counts() -> [u64; 3] {
+    [
+        ONE_MAKER[0].load(Ordering::Relaxed),
+        ONE_MAKER[1].load(Ordering::Relaxed),
+        ONE_MAKER[2].load(Ordering::Relaxed),
+    ]
+}
 
 #[cfg(test)]
 pub(crate) static CARD_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -293,14 +404,21 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once can make a heap each.
-/// Out of memory pauses growth of that kind and admits one retry at a time.
+/// releases it before. A take short of room while another makes the kind's
+/// heap waits for it and looks again ([`claim`]; with `LARP_HEAP_ONE_MAKER=0`
+/// two such takes make a heap each, as before). Out of memory pauses growth
+/// of that kind and admits one retry at a time.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    let attempt = match pools()[kind as usize].request(len, Instant::now)? {
+    let one = one_maker();
+    let attempt = match claim(&POOLS, &HEAP_MADE, kind as usize, len, one)? {
         HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
         HeapRequest::Grow(attempt) => attempt,
+        HeapRequest::Wait => return None,
     };
+    // Ends the making on every way out below; declared before any lock of
+    // `POOLS` taken here, so it drops after them.
+    let _making = one.then(|| Making { table: &POOLS, made: &HEAP_MADE, kind: kind as usize });
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -339,6 +457,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         return None;
     };
     crate::made::at("heap of placed buffers", HEAP);
+    ONE_MAKER[0].fetch_add(1, Ordering::Relaxed);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::residency::set_heap(
         device,
@@ -668,12 +787,115 @@ mod tests {
         assert_eq!(creation.begin(unexpected_clock), Some(retry));
     }
 
+    // SAFETY: a test pool holds plain data (the explicit impl for the real
+    // pool, of D3D12 heaps, keeps the compiler from deriving this one).
+    unsafe impl Send for Pool<u8> {}
+
+    fn empty_pool() -> Pool<u8> {
+        Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0), making: false }
+    }
+
+    #[test]
+    fn with_one_maker_a_take_short_of_room_waits_while_the_kind_is_being_made() {
+        let mut pool = empty_pool();
+        assert_eq!(pool.request_as(STEP, unexpected_clock, true), Some(HeapRequest::Grow(0)));
+        assert!(pool.making);
+        assert_eq!(pool.request_as(STEP, unexpected_clock, true), Some(HeapRequest::Wait));
+        // Off: a second take makes a heap of its own, as before.
+        assert_eq!(pool.request_as(STEP, unexpected_clock, false), Some(HeapRequest::Grow(0)));
+        // A piece that fits is taken even while a heap is being made.
+        pool.heaps.push(Some(Heap { heap: 9u8, free: Free::first_taken(HEAP, STEP) }));
+        assert_eq!(pool.request_as(STEP, unexpected_clock, true), Some(HeapRequest::Existing(9, 0, STEP)));
+        pool.making = false;
+        assert_eq!(pool.request_as(HEAP, unexpected_clock, true), Some(HeapRequest::Grow(0)));
+        // Paused growth is still `None` once nobody makes one.
+        let mut paused = empty_pool();
+        paused.creation = HeapCreation::Refused;
+        assert_eq!(paused.request_as(STEP, unexpected_clock, true), None);
+        assert!(!paused.making);
+    }
+
+    /// Takes short of room at once (a dozen DirectStorage workers at a
+    /// scene change) make as many heaps as their pieces fill, one at a time,
+    /// not a heap each; no two pieces overlap; a making that ends without a
+    /// heap lets the waiting go. As larp-vk's test of `fb7d9710`, without a
+    /// device.
+    #[test]
+    fn takes_short_of_room_at_once_make_only_the_heaps_their_pieces_fill() {
+        for (piece, heaps) in [(8 << 20, 1), (MOST, 3)] {
+            let table: Mutex<[Pool<u8>; 4]> = Mutex::new([const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0), making: false } }; 4]);
+            let made = Condvar::new();
+            let makes = std::sync::atomic::AtomicUsize::new(0);
+            let start = std::sync::Barrier::new(12);
+            let kind = Kind::Upload as usize;
+            let mut taken: Vec<(usize, u64)> = std::thread::scope(|s| {
+                let workers: Vec<_> = (0..12)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            match claim(&table, &made, kind, piece, true) {
+                                Some(HeapRequest::Existing(_, number, at)) => (number, at),
+                                Some(HeapRequest::Grow(_)) => {
+                                    let _making = Making { table: &table, made: &made, kind };
+                                    let n = makes.fetch_add(1, Ordering::Relaxed);
+                                    // As slow as the driver is in play, so that the others are short meanwhile.
+                                    std::thread::sleep(Duration::from_millis(50));
+                                    let mut pools = table.lock().unwrap();
+                                    let pool = &mut pools[kind];
+                                    pool.heaps.push(Some(Heap { heap: n as u8, free: Free::first_taken(HEAP, piece) }));
+                                    (pool.heaps.len() - 1, 0)
+                                }
+                                other => panic!("a take got {other:?}"),
+                            }
+                        })
+                    })
+                    .collect();
+                workers.into_iter().map(|w| w.join().unwrap()).collect()
+            });
+            assert_eq!(makes.load(Ordering::Relaxed), heaps, "pieces of {} MiB", piece >> 20);
+            taken.sort();
+            for w in taken.windows(2) {
+                assert!(w[0].0 != w[1].0 || w[0].1 + piece <= w[1].1, "pieces overlap: {w:?}");
+            }
+            let pools = table.lock().unwrap();
+            assert!(!pools[kind].making);
+            assert_eq!(pools[kind].heaps.iter().flatten().count(), heaps);
+        }
+        // A making that ends with no heap (refused): the waiting are let go with `None`.
+        let table: Mutex<[Pool<u8>; 4]> = Mutex::new([const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0), making: false } }; 4]);
+        let made = Condvar::new();
+        let start = std::sync::Barrier::new(4);
+        let got: Vec<bool> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        match claim(&table, &made, 0, STEP, true) {
+                            Some(HeapRequest::Grow(attempt)) => {
+                                let _making = Making { table: &table, made: &made, kind: 0 };
+                                std::thread::sleep(Duration::from_millis(30));
+                                let _ = table.lock().unwrap()[0].creation.failed(attempt, None, Instant::now);
+                                false
+                            }
+                            None => true,
+                            other => panic!("a take got {other:?}"),
+                        }
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        assert_eq!(got.iter().filter(|&&waited_out| waited_out).count(), 3);
+        assert!(!table.lock().unwrap()[0].making);
+    }
+
     #[test]
     fn a_freed_range_bypasses_growth_during_cooldown_and_retry() {
         let start = Instant::now();
         let mut pool = Pool {
             heaps: vec![Some(Heap { heap: 17u8, free: Free::first_taken(HEAP, HEAP) })],
             creation: HeapCreation::Ready(0),
+            making: false,
         };
         let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
             Some(HeapRequest::Grow(epoch)) => epoch,

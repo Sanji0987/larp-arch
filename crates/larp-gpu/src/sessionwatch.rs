@@ -460,6 +460,12 @@ fn figures() -> Vec<Figure> {
     let [.., heaps, released] = crate::heaps::counts();
     out.push(Figure::count("heaps of placed buffers held", heaps));
     out.push(Figure::count("heaps of placed buffers released", released));
+    // One heap made at a time (`crate::heaps`, LARP_HEAP_ONE_MAKER): heaps
+    // made, and takes that waited for another's making, of those served.
+    let [made, waited, served] = crate::heaps::one_maker_counts();
+    out.push(Figure::count("heaps of placed buffers made", made));
+    out.push(Figure::count("placed-buffer takes that waited for a heap being made", waited));
+    out.push(Figure::count("of those, served from a heap", served));
     // Last, so the figures before keep their places: the process's commit
     // (its private bytes), then the system's, to tell the two apart.
     out.push(Figure::bytes(
