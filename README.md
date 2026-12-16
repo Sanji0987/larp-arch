@@ -64,6 +64,10 @@ To have an AI assistant run these checks for you, paste the prompt in [`security
 it starts by listing which tools and MCP servers (VirusTotal, GitHub) it has, maps the tree, and reviews it
 read-only.
 
+To have an AI assistant run these checks for you, paste the prompt in [`security-prompt.md`](security-prompt.md):
+it starts by listing which tools and MCP servers (VirusTotal, GitHub) it has, maps the tree, and reviews it
+read-only.
+
 How this fork was reviewed: with an AI coding assistant (Claude Code). It read the build scripts and
 dependency changes in full, ran the pattern scan on the lines each upstream sync added, ran ClamAV and YARA
 (no hits), checked the vendor DLLs' signatures, and looked up file hashes on VirusTotal through an MCP server
