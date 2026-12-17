@@ -1,81 +1,69 @@
 # larp-arch
 
-My Linux fork of an open-source (GPL-3.0) compatibility layer that runs an Xbox Series game's own x86-64
-code on a PC and translates its graphics to Direct3D 12. I run it on CachyOS (Arch) under GE-Proton with an
-NVIDIA RTX card. This repository holds the changes I made for that setup.
+> [!IMPORTANT]
+> **Copy / history notice.** Rebuilt 2026-12-16 from my private fork (commits from 2026-12-06 to 2026-12-15,
+> replayed as PRs) after the original repository became unavailable on GitHub. Original commit authors and
+> dates are preserved for history; those contributors are not involved with this copy. No game files or
+> decompiled game shaders are included, and upstream project names, links, and process docs are omitted.
 
-> **About this history.** The commits here come from my private fork and were made between 2026-12-06 and
-> 2026-12-15. They keep their original dates and authors. They were replayed as pull requests on 2026-12-16,
-> after the upstream repository became unavailable on GitHub. No game files are included, and neither are
-> replacement shaders decompiled from a game's own programs. Upstream's process files and most of its guides
-> are left out, and the upstream project's name and links are replaced with neutral words in the markdown that
-> remains.
+Linux fork of an open-source (GPL-3.0) compatibility layer that runs an Xbox Series game's x86-64 code on PC
+and translates graphics to Direct3D 12. Holds AI-assisted fixes and experiments built and tested for CachyOS
+(Arch), GE-Proton, and NVIDIA RTX.
 
 ## What the fork adds
 
 | Area | Changes |
 |---|---|
-| Logging under Wine / Proton | Runtime output mirrored to `larp.log` with `.old` rotation and an append fallback; `stalls.log` in the data folder by default; host-memory, blob-timing, wait and stall diagnostics |
-| Input on Wayland | Cursor clip, direct mouse without bleed-through, radial wheel, light mouse smoothing, vehicle auto-center, no per-frame turn limit, stuck mouse buttons released, mouse-wheel scope zoom |
-| Settings | Live crowd and traffic density sliders, an experimental depth of field row, smooth keyboard steering, all in every menu language |
-| Pipeline cache | The warm pipeline list survives changes to runtime-only settings, with a log line naming what its identity follows |
-| Performance experiments | An A/B trial of indexed refresh spans on the submission path; placed-buffer heaps made one at a time when many loader threads run short at once |
-| Diagnostics | Frames over 50 and 100 ms counted in each 5-second line; pipeline waits say how long that pipeline took to make |
+| Wine / Proton logging | Mirror output to `larp.log` (`.old` rotation + append fallback), default `stalls.log` in data dir, memory/blob/wait/stall diagnostics |
+| Wayland input | Cursor clip, direct mouse without bleed-through, radial wheel, light smoothing, vehicle auto-center, uncapped turn rate, stuck-button release, wheel scope zoom |
+| Settings | Live crowd/traffic sliders, experimental depth of field, smooth keyboard steering (all menu languages) |
+| Pipeline cache | Warm pipeline list survives runtime-only setting changes and logs its identity inputs |
+| Perf experiments | Indexed refresh-span A/B trial; serialized placed-buffer heap creation under loader contention |
+| Diagnostics | >50 ms and >100 ms frame counts per 5 s line; pipeline build duration logged on waits |
 
-Each change, with the reason for it and its on/off switch: [`FORK_NOTES.md`](FORK_NOTES.md).
+Full list, rationale, and on/off switches: [`FORK_NOTES.md`](FORK_NOTES.md).
 
 ## Building on Arch / CachyOS
 
-You need rustup (the toolchain in `rust-toolchain.toml`, with the `x86_64-pc-windows-msvc` target),
-`cargo-xwin`, `clang` and `lld`, and Microsoft DXC (a Linux release that ships `libdxil.so`):
+Requires `rustup` (toolchain in `rust-toolchain.toml` + `x86_64-pc-windows-msvc`), `cargo-xwin`, `clang`,
+`lld`, and Linux Microsoft DXC (with `libdxil.so`):
 
 ```sh
 DXC=/path/to/dxc scripts/build-cachyos.sh --release
 ```
 
-The build writes `larp.exe` under `target/x86_64-pc-windows-msvc/release/` and the compiled replacement
-shaders to `target/shader-replace/`; a deployment needs both. The unit tests run under Wine:
-[`FORK_NOTES.md`](FORK_NOTES.md), section 3, has the commands.
+Outputs `target/x86_64-pc-windows-msvc/release/larp.exe` and `target/shader-replace/` (deploy both). Wine
+unit-test commands are in [`FORK_NOTES.md`](FORK_NOTES.md) §3. Supply your own game files.
 
-You supply the game files yourself. Nothing from the game is in this repository.
+## How this fork was built
 
-## Checking this code for malware
+Every patch here was built with AI coding assistants (Claude Code and Gemini) under my direction, not
+hand-written from scratch. The technical and implementation knowledge came from the assistants, while changes
+were kept to the existing human-written patterns and conventions already in the codebase rather than generic
+pretrained LLM patterns.
 
-Game-themed malware spread in December 2026, for example through GitHub comments telling people to paste
-`iex (irm …)` into PowerShell. Don't take anyone's word for a build, mine included. Here is what was checked
-for this fork, and how to repeat it:
+My side of the work was running the CachyOS / GE-Proton / RTX setup, reproducing crashes, freezes, and Wayland
+input bugs in-game, pulling runtime logs (`larp.log`, `stalls.log`, crash traces), and steering the assistants
+on what to read, which codebase patterns and platform gates to follow, and when to drop a change. Diffs were
+cross-checked in read-only mode with a second assistant before keeping them, and every build was live-tested
+against a known-good backup so regressions could be rolled back immediately.
 
-- **Read what runs at build time.** `build.rs` files, `.cargo/`, scripts and CI workflows run on your machine
-  or your runner. In this fork they start `dxc` (the shader compiler), `git` (to stamp the commit into the
-  exe), `rustc -V`, and the C++ compiler for D3D12 Memory Allocator, and nothing else; check that a new
-  version still does only that.
-- **Check the dependencies.** Every crate in `Cargo.lock` comes from crates.io. Compare a new crate's
-  checksum with the crates.io index (`https://index.crates.io/`), or run `cargo deny` / `cargo audit`.
-- **Pattern-scan the source.** [`tools/security-scan/`](tools/security-scan/) looks for network access,
-  process starts, persistence, credential theft, obfuscation, injection, miners and droppers. On an update,
-  keep only the hits on lines it added and read each one in context.
-- **Scan binaries you download.** Run ClamAV and YARA rules (for example Neo23x0's signature-base) over
-  release archives and DLLs. Check the Authenticode signatures of vendor DLLs (NVIDIA DLSS / Streamline, AMD
-  FidelityFX). Look up file hashes on VirusTotal: a hash lookup does not upload your file.
-- **Decompile .NET launchers before running them**, with ILSpy (`ilspycmd`) or dnSpy. Look for downloads,
-  `Process.Start` and requests for administrator rights.
+## Checking for malware
 
-To have an AI assistant run these checks for you, paste the prompt in [`security-prompt.md`](security-prompt.md):
-it starts by listing which tools and MCP servers (VirusTotal, GitHub) it has, maps the tree, and reviews it
-read-only.
+Don't trust any build blindly (including this one): game-themed malware (e.g. PowerShell `iex (irm …)` lures)
+spread in December 2026. To verify a build or update yourself:
 
-To have an AI assistant run these checks for you, paste the prompt in [`security-prompt.md`](security-prompt.md):
-it starts by listing which tools and MCP servers (VirusTotal, GitHub) it has, maps the tree, and reviews it
-read-only.
+- **Build-time code:** inspect `build.rs`, `.cargo/`, scripts, and CI (here they only invoke `dxc`, `git`, `rustc -V`, and C++ for D3D12MA).
+- **Dependencies:** verify `Cargo.lock` crates against crates.io (`cargo deny` / `cargo audit`).
+- **Source scan:** run [`tools/security-scan/`](tools/security-scan/) on newly added lines and read hits in context.
+- **Binaries & DLLs:** run ClamAV + YARA (e.g. Neo23x0 signature-base), verify Authenticode signatures on DLSS/FSR DLLs, and look up hashes on VirusTotal (hash lookup only, no upload).
+- **.NET launchers:** decompile with ILSpy (`ilspycmd`) or dnSpy before running; check for downloads, `Process.Start`, and elevation prompts.
 
-How this fork was reviewed: with an AI coding assistant (Claude Code). It read the build scripts and
-dependency changes in full, ran the pattern scan on the lines each upstream sync added, ran ClamAV and YARA
-(no hits), checked the vendor DLLs' signatures, and looked up file hashes on VirusTotal through an MCP server
-(lookups only). Forks it took ideas from were scanned the same way before any of their code was read for
-porting. Nothing malicious was found. That is a record of what was checked, not a guarantee: check again
-yourself.
+To run these checks read-only with an AI assistant, use [`security-prompt.md`](security-prompt.md). This fork
+(and forks it studied before porting ideas) was reviewed this way with Claude Code (build/dep review, diff
+scans, ClamAV/YARA with zero hits, DLL signatures, VirusTotal hash lookups via MCP). Nothing malicious was
+found, but treat that as a record, not a guarantee: verify yourself.
 
 ## License
 
-GPL-3.0-or-later ([`LICENSE`](LICENSE)). The upstream project's authors hold the copyright on their code;
-[`FORK_NOTES.md`](FORK_NOTES.md) says where this fork starts from.
+GPL-3.0-or-later ([`LICENSE`](LICENSE)). Upstream authors hold copyright on their code; [`FORK_NOTES.md`](FORK_NOTES.md) documents where this fork starts.
