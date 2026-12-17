@@ -18,10 +18,10 @@
 //!
 //! NVIDIA's sources (Image Scaling SDK 1.0.3, MIT: `nis/LICENSE.txt`),
 //! unchanged, `NVSharpen` with the options NVIDIA's `NISOptimizer` gives
-//! sharpening alone on its own cards (DLSS runs on no other), compiled by
-//! `D3DCompile` at the first pass (`crate::host::compile`, cs_5_1; NIS's
-//! HLSL 5 path takes both compilers it may be, Microsoft's and Wine's
-//! vkd3d-shader). NIS reads one texture and writes another; DLSS wrote the
+//! sharpening alone on its own cards (DLSS runs on no other), precompiled at
+//! build time by DXC (`build.rs`, cs_6_0 DXIL; Wine's builtin vkd3d-shader
+//! miscompiles NIS's groupshared luma neighborhood under runtime D3DCompile).
+//! NIS reads one texture and writes another; DLSS wrote the
 //! title's output, so the output's first subresource is copied into a
 //! texture of ours (made for its size and format, again when they change)
 //! and NIS writes from that back into the output. The output stands in the
@@ -83,13 +83,17 @@ pub fn strength() -> f32 {
     f32::from_bits(ASKED.load(Relaxed))
 }
 
-const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
-const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
+/// Precompiled DXIL bytecode for `NVSharpen` (`build.rs`, DXC `cs_6_0`):
+/// index 0 is SDR (`NIS_HDR_MODE=0`, `NIS_CLAMP_OUTPUT=1`), index 1 is
+/// linear HDR (`NIS_HDR_MODE=1`, `NIS_CLAMP_OUTPUT=0`).
+const NIS_DXIL: [&[u8]; 2] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/nis-hdr0.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nis-hdr1.dxil")),
+];
 
 /// `NISOptimizer` (`NIS_Config.h`) for sharpening alone on NVIDIA's cards:
-/// 32 by 32 pixels to a group of 128 threads.
+/// 32 by 32 pixels to a group of 128 threads (`build.rs` passes both to DXC).
 const BLOCK: u32 = 32;
-const THREADS: u32 = 128;
 
 /// Views in our heap, used as a ring: a pass writes two (our texture's
 /// shader view, the output's unordered access view), which last until its
@@ -191,18 +195,6 @@ fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
         output_viewport: [0, 0, width, height],
         reserved: [0.0; 2],
     }
-}
-
-/// The shader's source: NIS's options ahead of its main file, its header
-/// in the place the main file includes it.
-fn source(hdr: bool) -> String {
-    let options = format!(
-        "#define NIS_SCALER 0\n#define NIS_HDR_MODE {}\n#define NIS_CLAMP_OUTPUT {}\n#define NIS_BLOCK_WIDTH {BLOCK}\n\
-         #define NIS_BLOCK_HEIGHT {BLOCK}\n#define NIS_THREAD_GROUP_SIZE {THREADS}\n",
-        u8::from(hdr),
-        u8::from(!hdr)
-    );
-    options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
 }
 
 /// What the pass records with: the heap of its views, the root signature,
@@ -314,8 +306,7 @@ impl Pass {
     }
 
     fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
-        use windows::core::s;
-        let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
+        let code = NIS_DXIL[usize::from(hdr)];
         // SAFETY: the description points at the live code and root
         // signature through the call.
         unsafe {
@@ -513,4 +504,21 @@ pub(crate) fn report(frames: f64) {
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NIS_DXIL;
+
+    #[test]
+    fn embedded_nis_dxil_is_signed_dxbc() {
+        for (hdr, code) in NIS_DXIL.iter().enumerate() {
+            assert!(code.len() >= 20, "NIS HDR={hdr} DXIL unexpectedly short ({} bytes)", code.len());
+            assert_eq!(&code[..4], b"DXBC", "NIS HDR={hdr} missing DXBC container header");
+            assert!(
+                code[4..20].iter().any(|&b| b != 0),
+                "NIS HDR={hdr} DXIL container hash is all zeroes (unsigned)"
+            );
+        }
+    }
 }
