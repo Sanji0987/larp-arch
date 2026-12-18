@@ -57,6 +57,12 @@ thread_local! {
     // Only the presenting thread's periodic report is deferred. A nested
     // scope contributes to the same batch.
     static REPORT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    static FILE_REPORT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+struct ReportBatch {
+    stderr: Vec<u8>,
+    file: Vec<u8>,
 }
 
 struct InfoWriter;
@@ -83,51 +89,94 @@ impl Write for InfoWriter {
     }
 }
 
+struct FileInfoWriter;
+
+impl Write for FileInfoWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let buffered = FILE_REPORT.try_with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(batch) = slot.as_mut() else {
+                return false;
+            };
+            batch.extend_from_slice(bytes);
+            true
+        });
+        if matches!(buffered, Ok(true)) {
+            Ok(bytes.len())
+        } else {
+            file_io(|file| file.write_all(bytes))?;
+            Ok(bytes.len())
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let active = FILE_REPORT.try_with(|slot| slot.borrow().is_some());
+        if matches!(active, Ok(true)) {
+            Ok(())
+        } else {
+            file_io(|file| file.flush())
+        }
+    }
+}
+
 /// Collects informational lines until the guard drops on this thread.
 /// A slow log file or launcher pipe must not hold up the next present.
-/// Warnings, errors and crash output still go directly to stderr.
+/// Warnings, errors and crash output still go directly to stderr and `larp.log`.
 #[must_use]
 pub fn frame_report() -> impl Drop {
     struct Guard(bool, std::marker::PhantomData<std::rc::Rc<()>>);
     impl Drop for Guard {
         fn drop(&mut self) {
-            if self.0
-                && let Some(batch) = REPORT.take().filter(|b| !b.is_empty())
-            {
-                submit(batch);
+            if self.0 {
+                let stderr = REPORT.take().unwrap_or_default();
+                let file = FILE_REPORT.take().unwrap_or_default();
+                if !stderr.is_empty() || !file.is_empty() {
+                    submit(ReportBatch { stderr, file });
+                }
             }
         }
     }
-    Guard(
-        REPORT.with_borrow_mut(|slot| {
-            if slot.is_some() {
-                return false;
-            }
+    let started = REPORT.with_borrow_mut(|slot| {
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(Vec::new());
+        true
+    });
+    if started {
+        FILE_REPORT.with_borrow_mut(|slot| {
             *slot = Some(Vec::new());
-            true
-        }),
-        std::marker::PhantomData,
-    )
+        });
+    }
+    Guard(started, std::marker::PhantomData)
 }
 
-fn submit(batch: Vec<u8>) {
+fn submit(batch: ReportBatch) {
     // Keep at most eight reports queued even if the reader stops entirely.
     const BACKLOG: usize = 8;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static OMITTED: AtomicU64 = AtomicU64::new(0);
-    static QUEUE: OnceLock<Option<mpsc::SyncSender<Vec<u8>>>> = OnceLock::new();
+    static QUEUE: OnceLock<Option<mpsc::SyncSender<ReportBatch>>> = OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(BACKLOG);
+        let (tx, rx) = mpsc::sync_channel::<ReportBatch>(BACKLOG);
         std::thread::Builder::new()
             .name("frame reports".into())
             .spawn(move || {
                 for report in rx {
-                    let _ = std::io::stderr().write_all(&report);
+                    if !report.stderr.is_empty() {
+                        let _ = std::io::stderr().write_all(&report.stderr);
+                    }
+                    if !report.file.is_empty() {
+                        let _ = file_io(|file| file.write_all(&report.file));
+                    }
                     let missed = OMITTED.swap(0, Relaxed);
                     if missed != 0 {
                         crate::out::stderr(format_args!(
                             "frame reports: skipped {missed} reports while stderr was busy"
                         ));
+                        let _ = file_io(|file| {
+                            writeln!(file, "frame reports: skipped {missed} reports while log output was busy")
+                        });
                     }
                 }
             })
@@ -139,7 +188,12 @@ fn submit(batch: Vec<u8>) {
             OMITTED.fetch_add(1, Relaxed);
         }
     } else {
-        let _ = std::io::stderr().write_all(&batch);
+        if !batch.stderr.is_empty() {
+            let _ = std::io::stderr().write_all(&batch.stderr);
+        }
+        if !batch.file.is_empty() {
+            let _ = file_io(|file| file.write_all(&batch.file));
+        }
     }
 }
 
@@ -282,7 +336,11 @@ pub fn init() {
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_target(true)
-                .with_writer(FileSink)
+                .with_writer(
+                    FileSink
+                        .with_filter(|metadata| *metadata.level() != tracing::Level::INFO)
+                        .or_else(|| FileInfoWriter),
+                )
                 .with_filter(dynamic_filter_fn(|_, _| LOG_FILE.get().is_some())),
         )
         .try_init();
@@ -395,15 +453,21 @@ mod tests {
     fn nested_frame_reports_keep_one_batch_until_the_outer_scope_ends() {
         let report = super::frame_report();
         let mut writer = super::InfoWriter;
+        let mut file_writer = super::FileInfoWriter;
         writer.write_all(b"first").unwrap();
+        file_writer.write_all(b"file-first").unwrap();
         {
             let _nested = super::frame_report();
             writer.write_all(b"second").unwrap();
+            file_writer.write_all(b"file-second").unwrap();
         }
         let batch = super::REPORT.take();
+        let file_batch = super::FILE_REPORT.take();
         drop(report);
         assert_eq!(batch.as_deref(), Some(b"firstsecond".as_slice()));
+        assert_eq!(file_batch.as_deref(), Some(b"file-firstfile-second".as_slice()));
         assert!(super::REPORT.take().is_none());
+        assert!(super::FILE_REPORT.take().is_none());
     }
 
     fn read(larp: Option<&str>, rust: Option<&str>) -> String {
