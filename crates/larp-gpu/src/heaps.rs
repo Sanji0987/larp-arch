@@ -537,10 +537,18 @@ static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([const { Pool::new() }; KINDS]);
 /// Signalled when a making of some kind's heap ends, made or not ([`Making`]).
 static HEAP_MADE: Condvar = Condvar::new();
 
-/// Heaps made, takes that waited for another thread's making, and of those
-/// the ones then served from a heap (module comment, "One heap made at a
-/// time"), since the start.
+/// Placed-buffer heaps made (all paths via [`make_heap`]), takes that waited
+/// for another thread's making under `LARP_HEAP_ONE_MAKER`, and of those the
+/// ones then served from a heap, since the start.
 static ONE_MAKER: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Result of [`claim`]: either an existing piece or a growth attempt to make.
+/// Unlike [`HeapRequest`], `claim` handles `Wait` internally and never returns it.
+#[derive(Debug, PartialEq, Eq)]
+enum Claim<T> {
+    Existing(T, usize, u64),
+    Grow(u64),
+}
 
 /// Whether a kind's heap is made by one thread at a time
 /// (`LARP_HEAP_ONE_MAKER`, on unless an off word), read once and said once.
@@ -560,15 +568,14 @@ fn one_maker() -> bool {
 /// A take of `len` bytes of kind `kind` in `table` ([`Pool::request_as`]),
 /// waiting on `made` while another thread makes the kind's heap and asking
 /// again then: a piece, a heap to make (marked as being made when
-/// `one_maker`), or `None` (growth paused or refused). Never
-/// [`HeapRequest::Wait`].
+/// `one_maker`), or `None` (growth paused or refused).
 fn claim<T: Clone, R>(
     table: &Mutex<[Pool<T, R>; KINDS]>,
     made: &Condvar,
     kind: usize,
     len: u64,
     one_maker: bool,
-) -> Option<HeapRequest<T>> {
+) -> Option<Claim<T>> {
     let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
     let mut waited = false;
     loop {
@@ -580,12 +587,14 @@ fn claim<T: Clone, R>(
                 }
                 pools = made.wait(pools).unwrap_or_else(|e| e.into_inner());
             }
-            other => {
-                if waited && matches!(other, Some(HeapRequest::Existing(..))) {
+            Some(HeapRequest::Existing(heap, number, at)) => {
+                if waited {
                     ONE_MAKER[2].fetch_add(1, Ordering::Relaxed);
                 }
-                return other;
+                return Some(Claim::Existing(heap, number, at));
             }
+            Some(HeapRequest::Grow(attempt)) => return Some(Claim::Grow(attempt)),
+            None => return None,
         }
     }
 }
@@ -763,9 +772,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if !gated {
         let one = one_maker();
         let attempt = match claim(&POOLS, &HEAP_MADE, kind as usize, len, one)? {
-            HeapRequest::Existing(heap, number, at) => return Some((heap.0, number, at)),
-            HeapRequest::Grow(attempt) => attempt,
-            HeapRequest::Wait => return None,
+            Claim::Existing(heap, number, at) => return Some((heap.0, number, at)),
+            Claim::Grow(attempt) => attempt,
         };
         // Ends the making on every way out below; declared before any lock of
         // `POOLS` taken here, so it drops after them.
@@ -1578,8 +1586,8 @@ mod tests {
                         s.spawn(|| {
                             start.wait();
                             match claim(&table, &made, kind, piece, true) {
-                                Some(HeapRequest::Existing(_, number, at)) => (number, at),
-                                Some(HeapRequest::Grow(_)) => {
+                                Some(Claim::Existing(_, number, at)) => (number, at),
+                                Some(Claim::Grow(_)) => {
                                     let _making = Making { table: &table, made: &made, kind };
                                     let n = makes.fetch_add(1, Ordering::Relaxed);
                                     // As slow as the driver is in play, so that the others are short meanwhile.
@@ -1589,7 +1597,7 @@ mod tests {
                                     pool.heaps.push(Some(Heap { heap: n as u8, free: Free::first_taken(HEAP, piece), ahead: None }));
                                     (pool.heaps.len() - 1, 0)
                                 }
-                                other => panic!("a take got {other:?}"),
+                                None => panic!("a take got None"),
                             }
                         })
                     })
@@ -1615,7 +1623,7 @@ mod tests {
                     s.spawn(|| {
                         start.wait();
                         match claim(&table, &made, 0, STEP, true) {
-                            Some(HeapRequest::Grow(attempt)) => {
+                            Some(Claim::Grow(attempt)) => {
                                 let _making = Making { table: &table, made: &made, kind: 0 };
                                 std::thread::sleep(Duration::from_millis(30));
                                 let _ = table.lock().unwrap()[0].creation.failed(attempt, None, Instant::now);
