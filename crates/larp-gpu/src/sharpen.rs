@@ -83,9 +83,13 @@ pub fn strength() -> f32 {
     f32::from_bits(ASKED.load(Relaxed))
 }
 
+const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
+const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
+
 /// Precompiled DXIL bytecode for `NVSharpen` (`build.rs`, DXC `cs_6_0`):
 /// index 0 is SDR (`NIS_HDR_MODE=0`, `NIS_CLAMP_OUTPUT=1`), index 1 is
 /// linear HDR (`NIS_HDR_MODE=1`, `NIS_CLAMP_OUTPUT=0`).
+#[cfg(nis_precompiled)]
 const NIS_DXIL: [&[u8]; 2] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/nis-hdr0.dxil")),
     include_bytes!(concat!(env!("OUT_DIR"), "/nis-hdr1.dxil")),
@@ -94,6 +98,20 @@ const NIS_DXIL: [&[u8]; 2] = [
 /// `NISOptimizer` (`NIS_Config.h`) for sharpening alone on NVIDIA's cards:
 /// 32 by 32 pixels to a group of 128 threads (`build.rs` passes both to DXC).
 const BLOCK: u32 = 32;
+const THREADS: u32 = 128;
+
+/// Whether to use the build-time DXC-precompiled `cs_6_0` DXIL bytecode
+/// (`LARP_NIS_PRECOMPILED`, default on; `0`/`off` falls back to runtime
+/// `D3DCompile` for A/B).
+fn parse_precompiled(raw: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_NIS_PRECOMPILED", raw) != Some(false)
+}
+
+#[cfg(nis_precompiled)]
+fn precompiled_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_precompiled(std::env::var_os("LARP_NIS_PRECOMPILED").as_deref()))
+}
 
 /// Views in our heap, used as a ring: a pass writes two (our texture's
 /// shader view, the output's unordered access view), which last until its
@@ -195,6 +213,18 @@ fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
         output_viewport: [0, 0, width, height],
         reserved: [0.0; 2],
     }
+}
+
+/// The shader's source for runtime `D3DCompile` fallback: NIS's options
+/// ahead of its main file, its header in the place the main file includes it.
+fn source(hdr: bool) -> String {
+    let options = format!(
+        "#define NIS_SCALER 0\n#define NIS_HDR_MODE {}\n#define NIS_CLAMP_OUTPUT {}\n#define NIS_BLOCK_WIDTH {BLOCK}\n\
+         #define NIS_BLOCK_HEIGHT {BLOCK}\n#define NIS_THREAD_GROUP_SIZE {THREADS}\n",
+        u8::from(hdr),
+        u8::from(!hdr)
+    );
+    options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
 }
 
 /// What the pass records with: the heap of its views, the root signature,
@@ -306,7 +336,32 @@ impl Pass {
     }
 
     fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
-        let code = NIS_DXIL[usize::from(hdr)];
+        #[cfg(nis_precompiled)]
+        let precompiled = precompiled_enabled().then(|| NIS_DXIL[usize::from(hdr)]);
+        #[cfg(not(nis_precompiled))]
+        let precompiled: Option<&'static [u8]> = None;
+
+        let runtime;
+        let code: &[u8] = if let Some(dxil) = precompiled {
+            tracing::info!(
+                hdr,
+                precompiled = true,
+                bytes = dxil.len(),
+                "sharpening: NVIDIA Image Scaling using precompiled cs_6_0 DXIL (LARP_NIS_PRECOMPILED=0 for runtime D3DCompile)"
+            );
+            dxil
+        } else {
+            use windows::core::s;
+            runtime = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
+            tracing::info!(
+                hdr,
+                precompiled = false,
+                built_with_dxil = cfg!(nis_precompiled),
+                bytes = runtime.len(),
+                "sharpening: NVIDIA Image Scaling using runtime cs_5_1 D3DCompile"
+            );
+            &runtime
+        };
         // SAFETY: the description points at the live code and root
         // signature through the call.
         unsafe {
@@ -508,11 +563,10 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::NIS_DXIL;
-
+    #[cfg(nis_precompiled)]
     #[test]
     fn embedded_nis_dxil_is_signed_dxbc() {
-        for (hdr, code) in NIS_DXIL.iter().enumerate() {
+        for (hdr, code) in super::NIS_DXIL.iter().enumerate() {
             assert!(code.len() >= 20, "NIS HDR={hdr} DXIL unexpectedly short ({} bytes)", code.len());
             assert_eq!(&code[..4], b"DXBC", "NIS HDR={hdr} missing DXBC container header");
             assert!(
@@ -520,5 +574,18 @@ mod tests {
                 "NIS HDR={hdr} DXIL container hash is all zeroes (unsigned)"
             );
         }
+    }
+
+    #[test]
+    fn precompiled_switch_defaults_on_and_honors_off_words() {
+        use std::ffi::OsStr;
+        assert!(super::parse_precompiled(None));
+        assert!(super::parse_precompiled(Some(OsStr::new(""))));
+        assert!(super::parse_precompiled(Some(OsStr::new("1"))));
+        assert!(super::parse_precompiled(Some(OsStr::new("on"))));
+        assert!(super::parse_precompiled(Some(OsStr::new("unknown"))));
+        assert!(!super::parse_precompiled(Some(OsStr::new("0"))));
+        assert!(!super::parse_precompiled(Some(OsStr::new("off"))));
+        assert!(!super::parse_precompiled(Some(OsStr::new("false"))));
     }
 }

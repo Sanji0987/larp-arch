@@ -62,11 +62,17 @@ fn compile_nis() {
     const BLOCK: u32 = 32;
     const THREADS: u32 = 128;
 
+    println!("cargo:rustc-check-cfg=cfg(nis_precompiled)");
     println!("cargo:rerun-if-changed=src/nis/NIS_Main.hlsl");
     println!("cargo:rerun-if-changed=src/nis/NIS_Scaler.h");
     println!("cargo:rerun-if-env-changed=DXC");
 
-    let compiler = find_dxc();
+    let Some(compiler) = find_dxc() else {
+        println!(
+            "cargo:warning=dxc not found; NIS sharpening will fall back to runtime D3DCompile (set DXC=/path/to/dxc to precompile)"
+        );
+        return;
+    };
     if compiler.is_file() {
         println!("cargo:rerun-if-changed={}", compiler.display());
     }
@@ -126,11 +132,13 @@ fn compile_nis() {
         std::fs::rename(&part, &target)
             .unwrap_or_else(|e| panic!("rename {} -> {}: {e}", part.display(), target.display()));
     }
+    println!("cargo:rustc-cfg=nis_precompiled");
 }
 
 /// Locates DXC using the same precedence as `apps/larp/build.rs`: `DXC`,
 /// newest Windows Kits 10 `x64/dxc.exe` on Windows hosts, then `PATH`.
-fn find_dxc() -> PathBuf {
+/// Returns `None` when `DXC` is unset and no `dxc` binary is found on the host.
+fn find_dxc() -> Option<PathBuf> {
     let named = std::env::var_os("DXC").filter(|d| !d.is_empty());
     let is_bare = |name: &OsStr| {
         let mut parts = Path::new(name).components();
@@ -139,7 +147,7 @@ fn find_dxc() -> PathBuf {
     if let Some(named) = &named
         && !is_bare(named)
     {
-        return named.into();
+        return Some(named.into());
     }
     if cfg!(windows) && named.is_none() {
         let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
@@ -152,11 +160,12 @@ fn find_dxc() -> PathBuf {
             .collect();
         found.sort();
         if let Some(newest) = found.pop() {
-            return newest;
+            return Some(newest);
         }
     }
     println!("cargo:rerun-if-env-changed=PATH");
     println!("cargo:rerun-if-env-changed=PATHEXT");
+    let explicit = named.is_some();
     let name = named.unwrap_or_else(|| "dxc".into());
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut candidates: Vec<OsString> = Vec::new();
@@ -173,11 +182,18 @@ fn find_dxc() -> PathBuf {
             candidates.push(with);
         }
     }
-    std::env::split_paths(&path)
+    let found = std::env::split_paths(&path)
         .filter(|dir| !dir.as_os_str().is_empty())
         .flat_map(|dir| candidates.iter().map(move |c| dir.join(c)))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| name.into())
+        .find(|p| p.is_file());
+    if found.is_some() {
+        found
+    } else if explicit {
+        // Explicit DXC=<name> should still fail loudly rather than silently fall back.
+        Some(name.into())
+    } else {
+        None
+    }
 }
 
 /// The build's configuration beyond the sources and `rustc`, for the pipeline
