@@ -2459,28 +2459,52 @@ struct Reactive {
     title_out: This,
 }
 
+/// Whether DLSS Super Resolution receives the title's reactive mask
+/// (`LARP_DLSS_REACTIVE`, default on to match upstream `dd5cd33a4`).
+fn parse_reactive_mask(raw: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_DLSS_REACTIVE", raw) != Some(false)
+}
+
+/// Reads `LARP_DLSS_REACTIVE` once and logs the active setting at `info`.
+fn reactive_mask_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_reactive_mask(std::env::var_os("LARP_DLSS_REACTIVE").as_deref());
+        tracing::info!(
+            on,
+            "DLSS: reactive mask for super resolution (LARP_DLSS_REACTIVE=0 to disable; default on)"
+        );
+        on
+    })
+}
+
 /// Upscales `pass` with super resolution, given the title's reactive mask.
 fn super_resolve(pass: &Pass, state: &mut crate::draw::State, reactive: &Reactive) -> Upscaled {
     let Pass { ngx, ctx, list, dispatch, title_reset, ref inputs, .. } = *pass;
     let &Reactive { mask: reactive, stated, ref title_inputs, title_out } = reactive;
-    // The last of the copies into placed views: all of them stand before
-    // the mask is moved, which is around the evaluation alone.
-    let placed = place(list, reactive);
-    let host_mask = crate::resource::host_resource(reactive).map(ID3D12Resource::as_raw);
-    let mask = mask_use(reactive, stated, placed, host_mask.is_some(), title_inputs, title_out);
-    if mask == MaskUse::Left && !reactive.is_null() {
-        #[cfg(feature = "diagnostics")]
-        MISSING_REACTIVE.fetch_add(1, Relaxed);
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            tracing::warn!(
-                host_copy = host_mask.is_some(),
-                out_of_date = placed == Placed::Stale,
-                is_the_output = reactive == title_out,
-                "DLSS: the reactive mask the title named cannot be read and is left out (said once)"
-            );
+    let (placed, host_mask, mask) = if reactive_mask_enabled() {
+        // The last of the copies into placed views: all of them stand before
+        // the mask is moved, which is around the evaluation alone.
+        let placed = place(list, reactive);
+        let host_mask = crate::resource::host_resource(reactive).map(ID3D12Resource::as_raw);
+        let mask = mask_use(reactive, stated, placed, host_mask.is_some(), title_inputs, title_out);
+        if mask == MaskUse::Left && !reactive.is_null() {
+            #[cfg(feature = "diagnostics")]
+            MISSING_REACTIVE.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    host_copy = host_mask.is_some(),
+                    out_of_date = placed == Placed::Stale,
+                    is_the_output = reactive == title_out,
+                    "DLSS: the reactive mask the title named cannot be read and is left out (said once)"
+                );
+            }
         }
-    }
+        (placed, host_mask, mask)
+    } else {
+        (Placed::No, None, MaskUse::Left)
+    };
     let (feature, made_here) =
         ensure_feature(ngx, ctx, &ctx.sr, list, state, pass.asked(FeatureKind::SuperResolution));
     let Some(feature) = feature else {
@@ -3813,6 +3837,19 @@ mod tests {
         crate::rr::prelude_skipped(&prelude_a_token, format_args!("context A skipped again"));
         assert!(super::guided_reset(&token_a, true));
         assert!(!super::guided_reset(&token_a, false), "camera cut must clear pending dirty token");
+    }
+
+    #[test]
+    fn reactive_mask_switch_defaults_on_and_honors_off_words() {
+        use std::ffi::OsStr;
+        assert!(super::parse_reactive_mask(None));
+        assert!(super::parse_reactive_mask(Some(OsStr::new(""))));
+        assert!(super::parse_reactive_mask(Some(OsStr::new("1"))));
+        assert!(super::parse_reactive_mask(Some(OsStr::new("on"))));
+        assert!(super::parse_reactive_mask(Some(OsStr::new("unknown"))));
+        assert!(!super::parse_reactive_mask(Some(OsStr::new("0"))));
+        assert!(!super::parse_reactive_mask(Some(OsStr::new("off"))));
+        assert!(!super::parse_reactive_mask(Some(OsStr::new("false"))));
     }
 }
 

@@ -346,6 +346,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FRAME_RATE",
     "LARP_NO_TEARING",
     "LARP_DLSS_PRESET",
+    "LARP_DLSS_REACTIVE",
     // The view-age switch (`texevents`): whether a streamed texture's view
     // is made ahead and its slot held, or the young ones only counted. It
     // is read at record time and reaches no pipeline's description, so an
@@ -1672,6 +1673,8 @@ mod tests {
             ("LARP_FRAME_RATE", "30"),
             ("LARP_NO_TEARING", "1"),
             ("LARP_DLSS_PRESET", "K"),
+            ("LARP_DLSS_REACTIVE", "0"),
+            ("LARP_DLSS_REACTIVE", "1"),
             ("LARP_MOUSE_SENS", "1.5"),
             ("LARP_MOUSE_CAMERA_SENS", "0.8"),
             ("LARP_MOUSE_INVERT_Y", "1"),
