@@ -561,7 +561,7 @@ fn land_ready(host: &Host) -> usize {
             Late::Run(f) => Some((f.queue, f.fence)),
             _ => None,
         }).collect();
-        let n = landable(&fences, completed);
+        let n = landable(&fences, completed).expect("mock fences are not device-removed");
         if n == 0 {
             return 0;
         }
@@ -1292,4 +1292,14 @@ fn line_guard_holds_shared_line_test_lock_and_clears_line_on_drop() {
         "LineGuard::drop must clear settling before releasing the lock"
     );
     assert_eq!(in_flight_lists(), 0, "LineGuard::drop must reset IN_FLIGHT_LISTS");
+}
+
+#[test]
+fn landable_rejects_removed_device_fence_sentinel() {
+    let line = [Some((0, 2)), None, Some((1, 5)), Some((0, 2))];
+    assert_eq!(landable(&line, [1, 5]), Some(0));
+    assert_eq!(landable(&line, [2, 4]), Some(2));
+    assert_eq!(landable(&line, [2, 5]), Some(4));
+    assert_eq!(landable(&line, [u64::MAX, 5]), None);
+    assert_eq!(landable(&line, [2, u64::MAX]), None);
 }
