@@ -869,9 +869,7 @@ impl PreSend {
         if let Some(small) = pre.list {
             keep_small(number, small, pre.held);
         }
-        for handle in pre.handles {
-            crate::mips::sent(handle);
-        }
+        crate::mips::sent(&pre.handles);
     }
 }
 

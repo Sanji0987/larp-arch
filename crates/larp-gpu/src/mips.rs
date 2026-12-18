@@ -3870,19 +3870,33 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
-/// (`Host::mips_send`, after its list is on the graphics queue): a loaded
-/// handle's levels are read on the card from here on ([`level_image`]),
-/// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
-    with_mips(|m| {
+/// The drain sent the uploads queued ahead of each handle's exchange
+/// (`Host::mips_send`, after its list is on the graphics queue): loaded
+/// handles' levels are read on the card from here on ([`level_image`]),
+/// and their upload memory goes (dropped strictly off-lock).
+pub(crate) fn sent(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    let released = with_mips(|m| {
+        let mut released = Vec::new();
+        mark_sent_in(m, handles, &mut released);
+        released
+    });
+    drop(released);
+}
+
+fn mark_sent_in(m: &mut Mips, handles: &[u64], released: &mut Vec<Unsent>) {
+    for &handle in handles {
         if let Ok(r) = record(m, handle)
             && let Some(l) = r.loaded.as_mut()
         {
-            l.unsent = None;
+            if let Some(unsent) = l.unsent.take() {
+                released.push(unsent);
+            }
             l.sent = true;
         }
-    });
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle
@@ -4969,5 +4983,58 @@ mod make_ahead_tests {
         for (cpus, want) in [(4, 1), (8, 2), (12, 2), (16, 2), (24, 4), (32, 4)] {
             assert_eq!(super::ahead_pool_workers(cpus), want, "cpus={cpus}");
         }
+    }
+
+    #[test]
+    fn mark_sent_in_batches_loaded_handles_and_ignores_others() {
+        use std::collections::BTreeMap;
+        let dummy_range = || super::Range {
+            kind: super::Kind::Whole,
+            texinfo: 0,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size: 0,
+            cpu_read: false,
+            shifted: false,
+            content: None,
+        };
+        let make_record = |loaded: bool| super::Record {
+            range: dummy_range(),
+            key: [0; 14],
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: 0,
+            changes: VecDeque::new(),
+            next_change: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: loaded.then(|| {
+                Box::new(super::Loading {
+                    field: true,
+                    told: false,
+                    objects: 0,
+                    row_prefix: None,
+                    unsent: None,
+                    sent: false,
+                })
+            }),
+        };
+        let mut m = super::Mips::default();
+        m.slots.push(super::Slot { generation: 1, record: Some(make_record(true)) });
+        m.slots.push(super::Slot { generation: 1, record: Some(make_record(false)) });
+        m.slots.push(super::Slot { generation: 2, record: Some(make_record(true)) });
+        let h0 = super::handle_of(0, 1);
+        let h1 = super::handle_of(1, 1);
+        let h2 = super::handle_of(2, 2);
+        let stale = super::handle_of(2, 1);
+        let mut released = Vec::new();
+        super::mark_sent_in(&mut m, &[0, stale, h0, h1, h2], &mut released);
+        assert!(released.is_empty());
+        assert!(m.slots[0].record.as_ref().unwrap().loaded.as_ref().unwrap().sent);
+        assert!(m.slots[1].record.as_ref().unwrap().loaded.is_none());
+        assert!(m.slots[2].record.as_ref().unwrap().loaded.as_ref().unwrap().sent);
     }
 }
