@@ -14,14 +14,16 @@ and translates graphics to Direct3D 12. Holds AI-assisted fixes and experiments 
 
 | Area | Changes |
 |---|---|
-| Wine / Proton logging | Mirror output to `larp.log` (`.old` rotation + append fallback), default `stalls.log` in data dir, memory/blob/wait/stall diagnostics |
+| Wine / Proton logging | Mirror output to `larp.log` (`.old` rotation, off-present-thread `frame_report` batching + append fallback), default `stalls.log` in data dir, memory/blob/wait/stall diagnostics |
+| Upscaling & sharpening | Build-time DXC precompiled `cs_6_0` DXIL for NVIDIA Image Scaling (fixes Wine `d3dcompiler_47` 32-px column streaks) with linear-HDR NaN guard and `LARP_NIS_PRECOMPILED`; `LARP_DLSS_REACTIVE` toggle |
+| CPU & console instructions | `LARP_CORES=hybrid` shared-L3 hybrid P+E cluster split (35× lower runqueue wait on 24-core hybrid CPUs); native `clzero` zeroing-loop thunk patching (`LARP_PATCH_CLZERO`) |
 | Wayland input | Cursor clip, direct mouse without bleed-through, radial wheel, light smoothing, vehicle auto-center, uncapped turn rate, stuck-button release, wheel scope zoom |
 | Settings | Live crowd/traffic sliders, experimental depth of field, smooth keyboard steering (all menu languages) |
-| Pipeline cache | Warm pipeline list survives runtime-only setting changes and logs its identity inputs |
-| Perf experiments | Indexed refresh-span A/B trial; serialized placed-buffer heap creation under loader contention |
+| Pipeline cache | Warm pipeline list survives runtime-only setting changes (incl. `LARP_CORES`, `LARP_DENORMALS`, `LARP_PATCH_CLZERO`, `LARP_NIS_PRECOMPILED`, `LARP_DLSS_REACTIVE`) and logs its identity inputs |
+| GPU & streaming ports | One-maker placed-buffer heap creation (`LARP_HEAP_ONE_MAKER`), batched `mips::sent`, `u64::MAX` removed-device fence guard, oversized indirect dispatch split, direct plain-file DirectStorage mip reads, single-detile CPU mip 0, sharded texture layout cache, per-slice streamed mip bitmasks, 4 KiB pager in-flight guard, lockless untracked descriptor teardown |
 | Diagnostics | >50 ms and >100 ms frame counts per 5 s line; pipeline build duration logged on waits |
 
-Full list, rationale, and on/off switches: [`FORK_NOTES.md`](FORK_NOTES.md).
+Full list, rationale, and on/off switches: [`FORK_NOTES.md`](FORK_NOTES.md). Detailed 2026-12-19 writeup with before/after measurements: [`docs/2026-12-19-cpu-hybrid-clzero-and-ports.md`](docs/2026-12-19-cpu-hybrid-clzero-and-ports.md).
 
 ## Building on Arch / CachyOS
 
