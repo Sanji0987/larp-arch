@@ -553,11 +553,14 @@ enum Grid {
 /// Programs that can exceed [`PART`] groups in x, sorted by hash.
 const OVER: &[(&str, Grid)] = &[
     ("0ea6fac38d096770", Grid::Content),     // DenoiseShadowMaskLDSPacked
+    ("0f303afc7d91c03a", Grid::Content),     // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    ("1a90e86251be0059", Grid::Tile8),       // IndirectApplyDiffusionInScattering: ~129,600 at 2160p native
     ("1f1fbd86759b3da2", Grid::Tile8),       // ProjDecalReduceClassification_Scalarized
     ("2dc364df5d3278b8", Grid::FinalGather), // FinalGather_0_1_1_0
     ("34992f2b65a789a5", Grid::Tile8),       // TemporalResolve1_Alpha
     ("559d9f0184e15fe3", Grid::Content),     // TraceShadowRays_Checkerboard
     ("71883e40620a567a", Grid::Tile8),       // TemporalResolve2_Opaque_FrameStatistics
+    ("731a39171b568298", Grid::Tile8),       // IndirectApplyDiffusionInScattering_HeatHaze
     ("940c2635dc1312f4", Grid::FinalGather), // FinalGather_1_1_1_0
     ("b96880482a17f632", Grid::Tile8),       // ProjDecalReduceClassification_Vectorized
     ("c4183d3cbee28e8e", Grid::Tile8),       // ProjDecalResolve_Vectorized
@@ -1294,6 +1297,20 @@ mod tests {
         // The partial last column brings each grid up to 65,536 groups.
         assert_eq!(mode.plan("34992f2b65a789a5", (2041, 2048)).unwrap().unconditional, 2);
         assert_eq!(mode.plan("2dc364df5d3278b8", (2033, 1024)).unwrap().unconditional, 2);
+    }
+
+    #[test]
+    fn oversized_scattering_and_trail_passes_split_in_parts() {
+        assert!(OVER.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        for mode in [SplitMode::Native, SplitMode::Extended, SplitMode::Wine] {
+            let trail = mode.plan("0f303afc7d91c03a", (1920, 1080)).unwrap();
+            assert!(split_records(0, trail).all(|r| r.count_at.is_none()));
+            for hash in ["1a90e86251be0059", "731a39171b568298"] {
+                let plan = mode.plan(hash, (3840, 2160)).unwrap();
+                let expected = if mode == SplitMode::Wine { mode.capacity() } else { 2 };
+                assert_eq!(plan.unconditional, expected, "{hash}");
+            }
+        }
     }
 
     #[test]
