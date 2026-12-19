@@ -8858,7 +8858,7 @@ mod tests {
     fn shared_slots_skip_storage_writes_then_return_to_first_fit() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         for map in [single_virtual_map, single_physical_map] {
-            let _arena = TestArena::open(1, PAGE as u64);
+            let _arena = TestArena::open(1, 2 * PAGE as u64);
             let mut first = map(SLOT as u64);
             let mut neighbor = first;
             let mut next = map(14 * SLOT as u64);
@@ -8892,7 +8892,7 @@ mod tests {
     #[test]
     fn trimmed_slots_do_not_reuse_an_active_destination() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let _arena = TestArena::open(1, PAGE as u64);
+        let _arena = TestArena::open(1, 2 * PAGE as u64);
         let mut map = single_virtual_map(PAGE as u64);
         let mut other = single_virtual_map(14 * SLOT as u64);
         let mut tail = single_virtual_map(SLOT as u64);
@@ -8921,7 +8921,7 @@ mod tests {
     #[test]
     fn overlapping_storage_writes_hold_each_slot_until_its_last_one_ends() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let arena = TestArena::open(1, PAGE as u64);
+        let arena = TestArena::open(1, 2 * PAGE as u64);
         let at = arena.base;
         let held = || state().as_ref().unwrap().small[&0].resting;
         let mut one = single_virtual_map(SLOT as u64);
@@ -8966,7 +8966,7 @@ mod tests {
     fn dropped_storage_writes_never_leak_shared_slots() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let breaches = BREACHES.load(Relaxed);
-        let arena = TestArena::open(1, PAGE as u64);
+        let arena = TestArena::open(1, 2 * PAGE as u64);
         let mut keep = single_physical_map(SLOT as u64);
         let mut map = single_physical_map(15 * SLOT as u64);
         // SAFETY: single-chunk maps in the test arena.
@@ -8995,7 +8995,7 @@ mod tests {
     #[test]
     fn resting_slots_are_asked_about_only_when_their_class_needs_a_page() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let _arena = TestArena::open(2, 2 * PAGE as u64);
+        let _arena = TestArena::open(2, 4 * PAGE as u64);
         let asks = || FRAME[IN_FLIGHT_ASKS].load(Relaxed);
         let mut first = single_virtual_map(SLOT as u64);
         let mut neighbor = first;

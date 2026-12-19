@@ -8501,7 +8501,7 @@ mod shown_filter_tests {
             with_registry(|_| {
                 s.spawn(|| {
                     let at = move |_| _ = claimed.send(());
-                    shown::steps::watch(at, || hold(slot, 1 << 32 | 44, &view, By::Draw));
+                    shown::steps::watch(at, || hold(slot, 1 << 32 | 44, &view, By::Ahead));
                 });
                 seen.recv_timeout(std::time::Duration::from_secs(60)).expect("claimed with the lock held by another");
                 assert!(SHOWN.may_have(slot));
