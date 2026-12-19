@@ -1148,6 +1148,10 @@ fn gym_action_buttons(hash: u32, hashes: &[u32], buttons: u32, active: bool) -> 
 enum Scene { #[default] Normal, Photo, Document, Phone, VehicleAudio, PhotoDialog, FrontendDialog, Radar, VehicleRegistration, LadderRepair, OnFootShop, GymMenu, GymWorkout, OrderMenu, Fishing, PaperInspect, GrappleCounter, Meditation }
 
 static CURRENT_SCENE: AtomicU8 = AtomicU8::new(Scene::Normal as u8);
+/// The scene is plain play: [`Scene::Normal`], no pause menu (`0x4418df2d`)
+/// and no modal (`0xd60d9673`). Published by the action frame for the
+/// poll thread's [`direct_pad`] bridges.
+static NORMAL_WORLD_CONTEXT: AtomicBool = AtomicBool::new(false);
 static POOL_AIMING: AtomicBool = AtomicBool::new(false);
 static POOL_PLACING: AtomicBool = AtomicBool::new(false);
 pub(super) fn pool_placing() -> bool { POOL_PLACING.load(Ordering::Acquire) }
@@ -1679,6 +1683,84 @@ fn vehicle_audio_pad(bindings: &[Binding], hashes: &[u32], keys: &[KeyState], bu
     pad
 }
 
+/// `LARP_DIRECT_PAD_BRIDGES` (on unless `0`/`off`): in plain play the next
+/// camera key presses View, the Up arrow D-pad Up and the shoulder switch
+/// (scroll wheel while aiming) D-pad Left on the pad, as the vehicle menu,
+/// radar and weapon wheel already do. Those reads are the title's raw pad
+/// buttons, which `SET_ACTION` never reaches.
+fn direct_bridges_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DIRECT_PAD_BRIDGES").ok()
+            .and_then(|v| larp_core::switch::on_off(v.trim())) != Some(false);
+        tracing::info!(on, "direct controls: pad bridges for next camera (View), Up arrow (D-pad Up) and aiming shoulder switch (D-pad Left)");
+        on
+    })
+}
+
+fn normal_world_context(scene: Scene, contexts: &[u32]) -> bool {
+    scene == Scene::Normal && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673)
+}
+
+fn normal_world_bridge_ready() -> bool {
+    NORMAL_WORLD_CONTEXT.load(Ordering::Acquire)
+        && mouse::mouse_captured()
+        && !crate::mapmouse::is_map_active()
+        && puzzle_mode() == mouse::PuzzleMode::None
+        && !pool_aiming()
+        && !pool_placing()
+}
+
+fn binding_uses_wheel(binding: &Binding) -> bool {
+    binding.sources.iter().any(|&(_, source)| matches!(source, Source::WheelUp | Source::WheelDown))
+}
+
+fn binding_claims_key(binding: Option<&Binding>, key: KeyState) -> bool {
+    binding.is_some_and(|binding| binding.sources.iter().any(|&(sign, source)| {
+        sign > 0.0 && matches!(source, Source::Key(vk) if mouse::bound_vk_held(&[key], 0, vk))
+    }))
+}
+
+/// Aiming a gun whose wheel is not a scope's zoom: not unarmed, not a
+/// zooming rifle (`crate::vehicle::is_scoped_rifle`), whose wheel zooms.
+fn weapon_allows_shoulder_switch(weapon: Option<u32>, unarmed: Option<bool>) -> bool {
+    unarmed != Some(true) && !weapon.is_some_and(crate::vehicle::is_scoped_rifle)
+}
+
+/// Whether the wheel's notches go to the shoulder switch now (the poll
+/// thread's [`mouse::wheel_pad_motion`]): on foot in plain play, aim held,
+/// the switch bound to the wheel, and a gun whose wheel is not a scope's.
+pub(super) fn aim_shoulder_wheel_active(keys: &[KeyState], buttons: u32, seat: crate::vehicle::Seat) -> bool {
+    if !direct_bridges_on() || seat != crate::vehicle::Seat::None || !normal_world_bridge_ready() { return false; }
+    let Some(hashes) = HASHES.get() else { return false };
+    let bindings = mouse::action_bindings();
+    binding_value(&bindings, hashes, 52, keys, buttons) > 0.0
+        && target_binding(&bindings, hashes, 96).is_some_and(binding_uses_wheel)
+        && weapon_allows_shoulder_switch(crate::vehicle::equipped_weapon_hash(), crate::vehicle::is_unarmed())
+}
+
+/// The pad buttons the plain-play bridges press: View for the next camera
+/// key (tap cycles the view, hold is the title's cinematic camera), D-pad Up
+/// for the Up arrow (not in an aircraft, whose pad Up is its own), and D-pad
+/// Left for the shoulder switch while aiming on foot (`scroll`: one wheel notch).
+#[allow(clippy::too_many_arguments)]
+fn normal_world_pad_buttons(
+    bindings: &[Binding], hashes: &[u32], keys: &[KeyState], buttons: u32,
+    seat: crate::vehicle::Seat, scroll: i32, weapon: Option<u32>, unarmed: Option<bool>,
+) -> u32 {
+    let mut out = 0u32;
+    if binding_value(bindings, hashes, 1, keys, buttons) > 0.0 { out |= super::VIEW; }
+    if seat != crate::vehicle::Seat::AircraftPilot && mouse::bound_vk_held(keys, buttons, 0x26) { out |= super::UP; }
+    if seat == crate::vehicle::Seat::None
+        && binding_value(bindings, hashes, 52, keys, buttons) > 0.0
+        && weapon_allows_shoulder_switch(weapon, unarmed)
+        && target_binding(bindings, hashes, 96).is_some_and(|binding| evaluate(binding, keys, buttons, 0.0, 0.0, scroll) > 0.0)
+    {
+        out |= super::LEFT;
+    }
+    out
+}
+
 pub(super) fn direct_pad(keys: &[KeyState], buttons: u32, seat: crate::vehicle::Seat, enabled: bool, wheel_active: bool, motion: (f32, f32, i32)) -> PadState {
     if !enabled { return PadState::default(); }
     let Some(hashes) = HASHES.get() else { return PadState::default() };
@@ -1716,6 +1798,15 @@ pub(super) fn direct_pad(keys: &[KeyState], buttons: u32, seat: crate::vehicle::
         pad.right_trigger = pad.right_trigger.max(wheel.right_trigger);
         pad.right_x = wheel.right_x;
         pad.right_y = wheel.right_y;
+    }
+    let fishing = fishing_active() && mouse::mouse_captured();
+    if direct_bridges_on() && !audio && !wheel_active && !radar && !fishing && !counter && normal_world_bridge_ready() {
+        let (weapon, unarmed) = if seat == crate::vehicle::Seat::None
+            && binding_value(&bindings, hashes, 52, keys, buttons) > 0.0
+        {
+            (crate::vehicle::equipped_weapon_hash(), crate::vehicle::is_unarmed())
+        } else { (None, None) };
+        pad.buttons |= normal_world_pad_buttons(&bindings, hashes, keys, buttons, seat, motion.2, weapon, unarmed);
     }
     pad
 }
@@ -1768,6 +1859,7 @@ struct FrameScratch {
     filtered: Vec<KeyState>,
     pool_filtered: Vec<KeyState>,
     counter_filtered: Vec<KeyState>,
+    bridge_filtered: Vec<KeyState>,
     current: ActionValues,
     previous: ActionValues,
     writes: Vec<(u32, f32)>,
@@ -1782,6 +1874,7 @@ impl Default for FrameScratch {
             filtered: Vec::with_capacity(256),
             pool_filtered: Vec::with_capacity(256),
             counter_filtered: Vec::with_capacity(256),
+            bridge_filtered: Vec::with_capacity(256),
             current: ActionValues(Vec::with_capacity(actions)),
             previous: ActionValues(Vec::with_capacity(actions)),
             writes: Vec::with_capacity(actions * 2),
@@ -1841,7 +1934,7 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     {
         set_puzzle_mode(mouse::PuzzleMode::None, 0);
     }
-    let FrameScratch { keys, presses: key_presses, filtered, pool_filtered, counter_filtered, current, previous, writes } = scratch;
+    let FrameScratch { keys, presses: key_presses, filtered, pool_filtered, counter_filtered, bridge_filtered, current, previous, writes } = scratch;
     let Some(allowed) = sample(&HOST, keys, key_presses) else { return };
     let (buttons, dx, dy, wheel) = mouse::action_motion();
     let enabled = allowed && mouse::mnk_enabled();
@@ -1868,6 +1961,8 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     let puzzle = if enabled && mouse::mouse_captured() { candidate } else { mouse::PuzzleMode::None };
     set_puzzle_mode(puzzle, if puzzle == mouse::PuzzleMode::None { 0 } else { candidate_context });
     CURRENT_SCENE.store(scene as u8, Ordering::Release);
+    let normal_world = normal_world_context(scene, contexts);
+    NORMAL_WORLD_CONTEXT.store(normal_world, Ordering::Release);
     larp_game::prompts::gym_space_prompt(scene == Scene::GymWorkout && enabled);
     larp_game::prompts::radar_location_prompt(scene == Scene::Radar && enabled);
     larp_game::prompts::vehicle_registration_prompt(scene == Scene::VehicleRegistration && enabled);
@@ -1953,6 +2048,34 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             binding.sources.iter().any(|&(sign, source)| sign > 0.0 && matches!(source, Source::Key(vk) if mouse::bound_vk_held(&[*key], 0, vk)))
         })));
     }
+    // The plain-play pad bridges (`direct_pad`): the keys they press on the
+    // pad do not also write the actions they are bound to, and an Up arrow
+    // held from play into a menu (the phone it opened) waits for its release.
+    thread_local! {
+        static UP_FROM_WORLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let normal_world_bridge = direct_bridges_on() && enabled && normal_world && mouse::mouse_captured()
+        && !on_map && !wheel_active && puzzle == mouse::PuzzleMode::None && !pool_aim && !placing;
+    let up_world = normal_world_bridge && seat != crate::vehicle::Seat::AircraftPilot;
+    let up_held = mouse::bound_vk_held(game_keys, 0, 0x26);
+    let hold_up = UP_FROM_WORLD.with(|cell| {
+        let latched = up_held && (up_world || cell.get());
+        cell.set(latched);
+        latched
+    });
+    let camera_binding = target_binding(&bindings, hashes, 1);
+    let aiming_shoulder = normal_world_bridge && seat == crate::vehicle::Seat::None
+        && binding_value(&bindings, hashes, 52, keys, buttons) > 0.0
+        && weapon_allows_shoulder_switch(crate::vehicle::equipped_weapon_hash(), crate::vehicle::is_unarmed());
+    let shoulder_claims_wheel = aiming_shoulder && target_binding(&bindings, hashes, 96).is_some_and(binding_uses_wheel);
+    bridge_filtered.clear();
+    let world_keys = if normal_world_bridge || hold_up {
+        bridge_filtered.extend(game_keys.iter().copied().filter(|&key| {
+            !(normal_world_bridge && binding_claims_key(camera_binding, key))
+                && !(hold_up && mouse::bound_vk_held(&[key], 0, 0x26))
+        }));
+        bridge_filtered.as_slice()
+    } else { game_keys };
     current.0.clear();
     if enabled {
         for binding in bindings.iter() {
@@ -1973,14 +2096,16 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             if scene == Scene::VehicleAudio && [393, 443, 444, 450, 799, 800, 825, 826, 828, 829]
                 .into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
             if [25, 74, 560].into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
+            if normal_world_bridge && Some(hash) == hashes.get(1).copied() { continue; }
+            if aiming_shoulder && Some(hash) == hashes.get(96).copied() { continue; }
             if wheel_active && [13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 36, 37].into_iter().any(|index| Some(hash) == hashes.get(index).copied()) { continue; }
             if flight_action_uses_pad(seat, hash, hashes) { continue; }
             if map_events && (Some(hash) == hashes.get(517).copied() || Some(hash) == hashes.get(519).copied()) { continue; }
             if world_mouse && scene != Scene::Radar && hashes.get(563..=581).is_some_and(|cursor| cursor.contains(&hash)) { continue; }
             let direct_look = crate::mousehook::active() && (Some(hash) == hashes.get(6).copied() || Some(hash) == hashes.get(7).copied());
             let action_buttons = gym_action_buttons(hash, hashes, if counter_mouse { buttons & !mouse::MB_LEFT } else { buttons }, gym_enabled);
-            let binding_keys = if scene == Scene::GrappleCounter { counter_filtered.as_slice() } else { game_keys };
-            let action_wheel = if scene == Scene::Fishing { 0 } else { wheel };
+            let binding_keys = if scene == Scene::GrappleCounter { counter_filtered.as_slice() } else { world_keys };
+            let action_wheel = if scene == Scene::Fishing || shoulder_claims_wheel { 0 } else { wheel };
             let mut value = evaluate(binding, binding_keys, action_buttons, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dx }, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dy }, action_wheel);
             if !counter_mouse && [309, 310].into_iter().any(|index| Some(hash) == hashes.get(index).copied())
                 && crate::vehicle::is_unarmed() == Some(true) && mouse::bound_vk_held(action_keys, buttons, 0x01) { value = 1.0; }
@@ -2685,6 +2810,57 @@ mod tests {
             assert!(scratch.current.0.as_ptr() == current_ptr || scratch.current.0.as_ptr() == previous_ptr);
             assert!(scratch.previous.0.as_ptr() == current_ptr || scratch.previous.0.as_ptr() == previous_ptr);
         }
+    }
+
+    #[test]
+    fn plain_play_excludes_menus_modals_and_other_scenes() {
+        let on_foot = [name_hash("OnFoot")];
+        assert!(normal_world_context(Scene::Normal, &on_foot));
+        assert!(normal_world_context(Scene::Normal, &[name_hash("InVehicle")]));
+        assert!(!normal_world_context(Scene::Normal, &[on_foot[0], 0x4418_df2d]));
+        assert!(!normal_world_context(Scene::Normal, &[on_foot[0], 0xd60d_9673]));
+        for scene in [Scene::Phone, Scene::Photo, Scene::Radar, Scene::VehicleAudio, Scene::Fishing, Scene::FrontendDialog, Scene::GrappleCounter, Scene::OnFootShop] {
+            assert!(!normal_world_context(scene, &on_foot), "{scene:?}");
+        }
+        // The phone's own contexts never classify as plain play.
+        assert_eq!(scene_from_contexts(&[on_foot[0], 0x908c_e3b8]), Scene::Phone);
+    }
+
+    #[test]
+    fn plain_play_bridges_press_view_up_and_the_aiming_shoulder_switch() {
+        use crate::vehicle::Seat;
+        let hashes: Vec<u32> = (0..ACTION_COUNT as u32).collect();
+        let bind = |index: usize, value: &str| Binding { name: format!("action_{index}"), sources: parse_sources(value).unwrap() };
+        let bindings = vec![bind(1, "V"), bind(52, "Mouse2"), bind(96, "WheelUp, WheelDown")];
+        let key = |vk: u8| KeyState { virtual_key: vk, ..KeyState::default() };
+        let pistol = Some(0x1b06_d571);
+        let sniper = Some(0x05fc_3c11);
+        let run = |keys: &[KeyState], buttons, seat, scroll, weapon, unarmed| normal_world_pad_buttons(&bindings, &hashes, keys, buttons, seat, scroll, weapon, unarmed);
+        assert_eq!(run(&[], 0, Seat::None, 0, None, None), 0);
+        // Next camera key -> View, on foot and in vehicles alike.
+        assert_eq!(run(&[key(b'V')], 0, Seat::None, 0, None, None), super::super::VIEW);
+        assert_eq!(run(&[key(b'V')], 0, Seat::Driver, 0, None, None), super::super::VIEW);
+        // Up arrow -> D-pad Up, but not in a pilot's seat.
+        assert_eq!(run(&[key(0x26)], 0, Seat::Driver, 0, None, None), super::super::UP);
+        assert_eq!(run(&[key(0x26)], 0, Seat::AircraftPilot, 0, None, None), 0);
+        // A wheel notch while aiming a gun -> D-pad Left (either direction).
+        assert_eq!(run(&[], mouse::MB_RIGHT, Seat::None, 120, pistol, Some(false)), super::super::LEFT);
+        assert_eq!(run(&[], mouse::MB_RIGHT, Seat::None, -120, pistol, Some(false)), super::super::LEFT);
+        // Not aiming, unarmed, a zooming scope, or in a vehicle: the wheel is left alone.
+        assert_eq!(run(&[], 0, Seat::None, 120, pistol, Some(false)), 0);
+        assert_eq!(run(&[], mouse::MB_RIGHT, Seat::None, 120, None, Some(true)), 0);
+        assert_eq!(run(&[], mouse::MB_RIGHT, Seat::None, 120, sniper, Some(false)), 0);
+        assert_eq!(run(&[], mouse::MB_RIGHT, Seat::Driver, 120, pistol, Some(false)), 0);
+        // The gap poll between notches presses nothing.
+        assert_eq!(run(&[], mouse::MB_RIGHT, Seat::None, 0, pistol, Some(false)), 0);
+        // A keyboard binding of the switch works while aiming too.
+        let keyed = vec![bind(52, "Mouse2"), bind(96, "X")];
+        assert_eq!(normal_world_pad_buttons(&keyed, &hashes, &[key(b'X')], mouse::MB_RIGHT, Seat::None, 0, pistol, Some(false)), super::super::LEFT);
+        assert!(binding_uses_wheel(&bindings[2]));
+        assert!(!binding_uses_wheel(&keyed[1]));
+        assert!(binding_claims_key(Some(&bindings[0]), key(b'V')));
+        assert!(!binding_claims_key(Some(&bindings[0]), key(b'C')));
+        assert!(!binding_claims_key(None, key(b'V')));
     }
 
     #[test]

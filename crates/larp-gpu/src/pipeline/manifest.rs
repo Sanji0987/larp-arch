@@ -316,6 +316,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
     "LARP_SMOOTH_STEERING",
+    "LARP_DIRECT_PAD_BRIDGES",
     // The water disturbers' order (`larp_hle::water_order`): hooks on the
     // title's CPU code that order its disturber records and count reads. It
     // reaches no pipeline's description, and its off and on runs must start

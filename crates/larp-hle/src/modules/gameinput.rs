@@ -1533,7 +1533,10 @@ impl State {
             let wheel_active = enabled && puzzle == mouse::PuzzleMode::None && !audio && (crate::mousehook::refresh_hud_state_cache().0 || actions::wheel_opening(&keys, buttons, enabled));
             let radar = enabled && actions::radar_active() && mouse::mouse_captured();
             let fishing = enabled && actions::fishing_active() && mouse::mouse_captured() && !wheel_active && !radar;
-            let motion = mouse::wheel_pad_motion(wheel_active || radar || fishing);
+            let aim_scroll = enabled && !audio && !wheel_active && !radar && !fishing
+                && puzzle == mouse::PuzzleMode::None
+                && actions::aim_shoulder_wheel_active(&keys, buttons, seat);
+            let motion = mouse::wheel_pad_motion(wheel_active || radar || fishing, aim_scroll);
             let mut pad = actions::direct_pad(&keys, buttons, seat, enabled, wheel_active, motion);
             if let Some((x, y)) = self.fishing_reel.update(fishing, motion.2, now) {
                 pad.right_x = x;

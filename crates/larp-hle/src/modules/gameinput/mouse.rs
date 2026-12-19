@@ -178,6 +178,8 @@ static TRIGGER_PRESSED: AtomicU32 = AtomicU32::new(0);
 static WHEEL_PAD_DX: AtomicI32 = AtomicI32::new(0);
 static WHEEL_PAD_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_PAD_SCROLL: AtomicI32 = AtomicI32::new(0);
+/// The poll after an aiming wheel notch's press shows none ([`take_direct_wheel_notch`]).
+static DIRECT_WHEEL_GAP: AtomicBool = AtomicBool::new(false);
 const PRESSED_SHIFT: u32 = 16;
 /// The held half of [`MOUSE_BUTTONS`].
 const HELD: u32 = (1 << PRESSED_SHIFT) - 1;
@@ -2175,13 +2177,42 @@ pub(super) fn action_motion() -> (u32, f32, f32, i32) {
     ((MOUSE_BUTTONS.load(Ordering::Relaxed) & HELD) | pressed, dx * scale, dy * scale * if look_invert_y() { -1.0 } else { 1.0 }, wheel)
 }
 
-pub(super) fn wheel_pad_motion(active: bool) -> (f32, f32, i32) {
+/// One wheel notch (120) a press and a poll with none between two, from the
+/// direct-mode wheel queue, so quick aiming notches stay presses of their own
+/// (`taps` keeps them for the title), as [`wheel_press`] does for `mnk`.
+fn take_direct_wheel_notch() -> i32 {
+    const NOTCH: i32 = 120;
+    if DIRECT_WHEEL_GAP.swap(false, Ordering::Relaxed) {
+        return 0;
+    }
+    let mut notch = 0;
+    let _ = WHEEL_PAD_SCROLL.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |acc| {
+        notch = acc.clamp(-NOTCH, NOTCH);
+        let most = WHEEL_BACKLOG * NOTCH;
+        Some((acc - notch).clamp(-most, most))
+    });
+    DIRECT_WHEEL_GAP.store(notch != 0, Ordering::Relaxed);
+    notch
+}
+
+/// The wheel / radar / fishing cursor motion and wheel scroll (`active`), or,
+/// while aiming on foot with the shoulder switch on the wheel (`aim_scroll`),
+/// one wheel notch at a time for `actions::direct_pad`.
+pub(super) fn wheel_pad_motion(active: bool, aim_scroll: bool) -> (f32, f32, i32) {
     let dx = WHEEL_PAD_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = WHEEL_PAD_DY.swap(0, Ordering::Relaxed) as f32;
-    let scroll = WHEEL_PAD_SCROLL.swap(0, Ordering::Relaxed);
-    if !active || !mouse_captured() { return (0.0, 0.0, 0); }
-    let (x, y) = smooth_mouse_stick(dx, dy, camera_look_sensitivity(), look_invert_y());
-    (x, y, scroll)
+    if active && mouse_captured() {
+        DIRECT_WHEEL_GAP.store(false, Ordering::Relaxed);
+        let scroll = WHEEL_PAD_SCROLL.swap(0, Ordering::Relaxed);
+        let (x, y) = smooth_mouse_stick(dx, dy, camera_look_sensitivity(), look_invert_y());
+        return (x, y, scroll);
+    }
+    if aim_scroll && mouse_captured() {
+        return (0.0, 0.0, take_direct_wheel_notch());
+    }
+    DIRECT_WHEEL_GAP.store(false, Ordering::Relaxed);
+    WHEEL_PAD_SCROLL.store(0, Ordering::Relaxed);
+    (0.0, 0.0, 0)
 }
 
 fn note_direct_press(button: u32) {
@@ -3235,6 +3266,7 @@ pub(super) fn discard_motion() {
     WHEEL_PAD_DX.store(0, Ordering::Relaxed);
     WHEEL_PAD_DY.store(0, Ordering::Relaxed);
     WHEEL_PAD_SCROLL.store(0, Ordering::Relaxed);
+    DIRECT_WHEEL_GAP.store(false, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
     WHEEL_GAP.store(false, Ordering::Relaxed);
     MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
@@ -10457,5 +10489,37 @@ mod tests {
             RADIO_WHEEL_LATCH.load(Ordering::Relaxed),
             RadioLatchState::Idle as u8
         );
+    }
+
+    /// Aiming wheel notches reach `direct_pad` one at a time with an empty poll
+    /// between, a spin's backlog capped; outside aiming / the wheel they are dropped.
+    #[test]
+    fn aiming_wheel_notches_are_one_press_each_with_a_gap() {
+        let _guard = test_lock();
+        let was = mouse_captured();
+        set_test_capture(true);
+        WHEEL_PAD_SCROLL.store(0, Ordering::Relaxed);
+        DIRECT_WHEEL_GAP.store(false, Ordering::Relaxed);
+        WHEEL_PAD_SCROLL.store(240, Ordering::Relaxed);
+        assert_eq!(wheel_pad_motion(false, true).2, 120);
+        assert_eq!(wheel_pad_motion(false, true).2, 0);
+        assert_eq!(wheel_pad_motion(false, true).2, 120);
+        assert_eq!(wheel_pad_motion(false, true).2, 0);
+        assert_eq!(wheel_pad_motion(false, true).2, 0);
+        WHEEL_PAD_SCROLL.store(-120, Ordering::Relaxed);
+        assert_eq!(wheel_pad_motion(false, true).2, -120);
+        // A long spin keeps at most WHEEL_BACKLOG notches waiting.
+        DIRECT_WHEEL_GAP.store(false, Ordering::Relaxed);
+        WHEEL_PAD_SCROLL.store(120 * 50, Ordering::Relaxed);
+        assert_eq!(wheel_pad_motion(false, true).2, 120);
+        assert_eq!(WHEEL_PAD_SCROLL.load(Ordering::Relaxed), WHEEL_BACKLOG * 120);
+        // Not aiming: the queue is dropped, no stale notch later.
+        assert_eq!(wheel_pad_motion(false, false).2, 0);
+        assert_eq!(WHEEL_PAD_SCROLL.load(Ordering::Relaxed), 0);
+        assert!(!DIRECT_WHEEL_GAP.load(Ordering::Relaxed));
+        // The open wheel takes the whole scroll as before.
+        WHEEL_PAD_SCROLL.store(360, Ordering::Relaxed);
+        assert_eq!(wheel_pad_motion(true, true).2, 360);
+        set_test_capture(was);
     }
 }
