@@ -216,6 +216,8 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
 
 struct Placement {
     title: u64,
+    /// Fastest efficiency class cores (P-cores on hybrid CPUs; all cores on homogeneous CPUs).
+    fast_class: u64,
     // One sibling per physical core on the larger-L3 X3D domain, then the smaller-L3 domain.
     preload_large: u64,
     preload_small: u64,
@@ -234,7 +236,7 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], mode: Mode) -> Option<Plac
     let under = largest_cache_mask(caches, fast, mode == Mode::Ccd);
     let title = if under != 0 { under } else { fast };
     let (preload_large, preload_small) = preload_cores(cores, caches).unwrap_or_default();
-    Some(Placement { title, preload_large, preload_small })
+    Some(Placement { title, fast_class: fast, preload_large, preload_small })
 }
 
 // Only asymmetric two-domain L3 layouts (dual-CCD X3D). During startup warmup
@@ -355,6 +357,11 @@ enum Mode {
     Fast,
     /// `fast`, with one CCD picked on a symmetric multi-CCD CPU.
     Ccd,
+    /// Shared-L3 hybrid CPU split (e.g. Intel Core Ultra P/E):
+    /// critical / `TIME_CRITICAL` threads on P-cores, parallel job workers across
+    /// all cores, recording threads (console 8-12) on the lower E-core clusters,
+    /// and layer memory/housekeeping + low/idle title threads on the upper E-core clusters.
+    Hybrid,
     Title,
     Free,
 }
@@ -371,26 +378,100 @@ fn mode() -> Mode {
     })
 }
 
-/// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
-/// reads it: anything else is [`Mode::Fast`].
+/// `LARP_CORES` (`fast`, `ccd`, `hybrid`, `title` or `free`), as
+/// [`larp_core::switch::word`] reads it: anything else is [`Mode::Fast`].
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "ccd", "title", "free"]) {
+    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "ccd", "hybrid", "title", "free"]) {
         Some("ccd") => Mode::Ccd,
+        Some("hybrid") => Mode::Hybrid,
         Some("title") => Mode::Title,
         Some("free") => Mode::Free,
         _ => Mode::Fast,
     }
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Reads the mode and, in [`Mode::Fast`], [`Mode::Ccd`] or [`Mode::Hybrid`],
+/// which processors threads are bound to, and has the layer's frame threads
+/// bound as they start. Called once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    if bound_to().is_some() || hybrid_split().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
+}
+
+/// Processor groups for [`Mode::Hybrid`] on a hybrid P/E CPU with shared L3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HybridSplit {
+    /// Fastest efficiency class (P-cores): critical single-core & `TIME_CRITICAL` threads.
+    p_cores: u64,
+    /// All process-allowed cores: parallel worker pools (P-first, E-spill).
+    all: u64,
+    /// Lower E-core cluster half: `subrender` recording threads (console mask `8..=12`).
+    recording: u64,
+    /// Upper E-core cluster half: layer GPU bookkeeping (`frame_thread`) & low/idle title threads.
+    background: u64,
+}
+
+/// Splits `e_cores` into `(recording, background)` masks. When at least 12 E-cores
+/// are present (e.g. 16 E-cores across four 4-core clusters on Arrow Lake / Raptor Lake),
+/// splits cleanly into the lower half (clusters 0–1) and upper half (clusters 2–3);
+/// with fewer E-cores both lanes share `e_cores`.
+fn split_e_cores(e_cores: u64) -> (u64, u64) {
+    let total = e_cores.count_ones();
+    if total < 12 {
+        return (e_cores, e_cores);
+    }
+    let half = total / 2;
+    let mut lower = 0u64;
+    let mut rem = e_cores;
+    for _ in 0..half {
+        let bit = rem & rem.wrapping_neg();
+        lower |= bit;
+        rem &= !bit;
+    }
+    (lower, rem)
+}
+
+/// Computes the hybrid split from the fastest core class (`fast_class`) and
+/// `allowed` process affinity. Returns `None` on non-hybrid CPUs (including
+/// dual-CCD X3D CPUs where all cores share one efficiency class) or when
+/// process affinity leaves only P-cores or only E-cores.
+fn compute_hybrid_split(fast_class: u64, allowed: u64) -> Option<HybridSplit> {
+    let p_cores = fast_class & allowed;
+    let e_cores = allowed & !p_cores;
+    if p_cores == 0 || e_cores == 0 {
+        return None;
+    }
+    let (recording, background) = split_e_cores(e_cores);
+    Some(HybridSplit { p_cores, all: allowed, recording, background })
+}
+
+fn hybrid_split() -> Option<HybridSplit> {
+    static SPLIT: OnceLock<Option<HybridSplit>> = OnceLock::new();
+    *SPLIT.get_or_init(|| {
+        if mode() != Mode::Hybrid {
+            return None;
+        }
+        let host = topology()?;
+        let split = compute_hybrid_split(host.placement.fast_class, host.allowed as u64);
+        match split {
+            Some(s) => tracing::info!(
+                p_cores = listed(s.p_cores),
+                workers = listed(s.all),
+                recording = listed(s.recording),
+                background = listed(s.background),
+                "thread placement: LARP_CORES=hybrid (shared-L3 hybrid split): critical/TIME_CRITICAL on P-cores, \
+                 parallel workers across all cores, recording (console 8-12) and layer/background threads on E-core clusters"
+            ),
+            None => tracing::info!(
+                processors = listed(host.allowed as u64),
+                "thread placement: LARP_CORES=hybrid found no P/E split within process affinity; leaving threads unbound"
+            ),
+        }
+        split
+    })
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -478,9 +559,8 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
-fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+/// Binds `thread` to `mask` and updates [`BOUND_THREADS`].
+fn bind_mask(thread: *mut c_void, mask: usize, side: Side) {
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -492,6 +572,36 @@ fn bind(thread: *mut c_void, side: Side) {
         return;
     }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+}
+
+/// Binds `thread` to [`bound_to`]'s processors, if any.
+fn bind(thread: *mut c_void, side: Side) {
+    let Some(mask) = bound_to() else { return };
+    bind_mask(thread, mask, side);
+}
+
+/// Under [`Mode::Hybrid`], chooses a target mask from a title thread's Win32
+/// priority: `THREAD_PRIORITY_TIME_CRITICAL` (`15`) stays on P-cores, and
+/// below-normal / lowest / idle (`priority < 0`) moves to the background E-core
+/// lane; `NORMAL`..=`HIGHEST` (`0..15`) leaves the thread's mask untouched so
+/// recording and single-core pins are preserved.
+fn hybrid_priority_target(priority: i32, split: HybridSplit) -> Option<u64> {
+    const TIME_CRITICAL: i32 = 15;
+    if priority == TIME_CRITICAL {
+        Some(split.p_cores)
+    } else if priority < 0 {
+        Some(split.background)
+    } else {
+        None
+    }
+}
+
+/// Called from `kernel::SetThreadPriority` after the host priority change
+/// succeeds; routes critical and background title threads under [`Mode::Hybrid`].
+pub(crate) fn on_title_priority(thread: *mut c_void, priority: i32) {
+    let Some(split) = hybrid_split() else { return };
+    let Some(mask) = hybrid_priority_target(priority, split) else { return };
+    bind_mask(thread, mask as usize, Side::Title);
 }
 
 fn current_thread() -> *mut c_void {
@@ -599,9 +709,14 @@ pub fn title_thread() {
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
-/// (`larp_gpu::on_frame_thread`).
+/// (`larp_gpu::on_frame_thread`). In [`Mode::Hybrid`], places these
+/// memory-bandwidth and GPU bookkeeping workers on the E-core background lane.
 fn frame_thread() {
-    bind(current_thread(), Side::Layer);
+    if let Some(split) = hybrid_split() {
+        bind_mask(current_thread(), split.background as usize, Side::Layer);
+    } else {
+        bind(current_thread(), Side::Layer);
+    }
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -713,7 +828,7 @@ fn place_affinity_mask(
     }
     match mode {
         Mode::Title => place_title(mask as u64),
-        Mode::Fast | Mode::Ccd | Mode::Free => Placed::Dropped,
+        Mode::Fast | Mode::Ccd | Mode::Hybrid | Mode::Free => Placed::Dropped,
     }
 }
 
@@ -824,6 +939,29 @@ fn placed(mask: u64) -> Placed {
     }
 }
 
+/// Console recording threads' mask (`8..=12`, five processors).
+const CONSOLE_RECORDING_MASK: u64 = 0x1f00;
+
+/// Routes a console `SetThreadGroupAffinity` mask under [`Mode::Hybrid`]:
+/// - recording threads (console `8..=12` or multi-core subset of it) -> lower E-core clusters;
+/// - single-core pins on primary console cores (`0..=7`) -> P-cores;
+/// - multi-core worker pools -> all allowed cores (P-first, E-spill);
+/// - host-width masks (`mask >> CONSOLE_PROCESSORS != 0`) -> passed as-is.
+fn hybrid_group_target(mask: u64, split: HybridSplit) -> Placed {
+    if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
+        return Placed::AsItIs;
+    }
+    if mask == CONSOLE_RECORDING_MASK
+        || (mask.count_ones() >= 2 && (mask & !CONSOLE_RECORDING_MASK) == 0)
+    {
+        Placed::Host(split.recording)
+    } else if mask.count_ones() == 1 && (mask & 0x00ff) != 0 {
+        Placed::Host(split.p_cores)
+    } else {
+        Placed::Host(split.all)
+    }
+}
+
 #[inline]
 fn place_group_affinity_mask(
     mode: Mode,
@@ -834,11 +972,12 @@ fn place_group_affinity_mask(
     if mask == 0 {
         return Some(Placed::AsItIs);
     }
-    if group >= active_groups || (mode == Mode::Title && group != 0) {
+    if group >= active_groups || (matches!(mode, Mode::Title | Mode::Hybrid) && group != 0) {
         return None;
     }
     Some(match mode {
         Mode::Title => placed(mask),
+        Mode::Hybrid => hybrid_split().map_or(Placed::Dropped, |split| hybrid_group_target(mask, split)),
         Mode::Fast | Mode::Ccd | Mode::Free => Placed::Dropped,
     })
 }
@@ -853,7 +992,8 @@ fn host_group_affinity(mask: u64) -> GroupAffinity {
 }
 
 /// Says each mask of console processors the title places threads with once,
-/// with what became of it.
+/// with what became of it. Under [`Mode::Hybrid`], logs once per unique mask at
+/// `info` so release logs confirm how each console thread group was routed.
 fn said(mask: u64, host: Option<u64>, done: bool) {
     static SAID: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -861,6 +1001,21 @@ fn said(mask: u64, host: Option<u64>, done: bool) {
         return;
     }
     said.push(mask);
+    if mode() == Mode::Hybrid {
+        match host {
+            Some(host) => tracing::info!(
+                console = listed(mask),
+                host = listed(host),
+                accepted = done,
+                "thread placement (hybrid): console mask routed to host cores"
+            ),
+            None => tracing::info!(
+                console = listed(mask),
+                "thread placement (hybrid): console mask not passed on"
+            ),
+        }
+        return;
+    }
     match host {
         Some(host) => tracing::debug!(
             console = listed(mask),
@@ -887,8 +1042,8 @@ pub extern "system" fn SetThreadGroupAffinity(
     let asked = unsafe { affinity.read_unaligned() };
     let mode = mode();
     // Validate nonzero host groups before suppressing the call; group 0 always
-    // exists, and the title mode supports only that group.
-    let active_groups = if asked.mask == 0 || asked.group == 0 || mode == Mode::Title {
+    // exists, and the title/hybrid modes support only that group.
+    let active_groups = if asked.mask == 0 || asked.group == 0 || matches!(mode, Mode::Title | Mode::Hybrid) {
         1
     } else {
         host!("kernel32.dll", "GetActiveProcessorGroupCount": extern "system" fn() -> u16)()
@@ -1039,6 +1194,66 @@ mod tests {
         assert_eq!(mode(" Title\r"), Mode::Title);
         assert_eq!(mode("ccd"), Mode::Ccd);
         assert_eq!(mode(" CCD\r"), Mode::Ccd);
+        assert_eq!(mode("hybrid"), Mode::Hybrid);
+        assert_eq!(mode(" HYBRID\r"), Mode::Hybrid);
+    }
+
+    #[test]
+    fn hybrid_split_divides_arrow_lake_clusters_and_skips_homogeneous_cpus() {
+        // Core Ultra 9 285K: 8 non-SMT P-cores (0-7), 16 E-cores across 4 clusters (8-23).
+        let split = super::compute_hybrid_split(0x00ff, 0x00ff_ffff).expect("hybrid split");
+        assert_eq!(split.p_cores, 0x0000_00ff); // 0-7
+        assert_eq!(split.all, 0x00ff_ffff); // 0-23
+        assert_eq!(split.recording, 0x0000_ff00); // 8-15 (2x 4-core clusters)
+        assert_eq!(split.background, 0x00ff_0000); // 16-23 (2x 4-core clusters)
+
+        // Smaller hybrid (8 P-cores + 8 E-cores): recording and background share the 8 E-cores.
+        let small = super::compute_hybrid_split(0x00ff, 0x0000_ffff).expect("small hybrid");
+        assert_eq!(small.p_cores, 0x00ff);
+        assert_eq!(small.recording, 0xff00);
+        assert_eq!(small.background, 0xff00);
+
+        // Homogeneous CPU (e.g. dual-CCD X3D where all cores share one efficiency class): None.
+        assert_eq!(super::compute_hybrid_split(0xffff_ffff, 0xffff_ffff), None);
+        // Process affinity restricted to P-cores only or E-cores only: None.
+        assert_eq!(super::compute_hybrid_split(0x00ff, 0x00ff), None);
+        assert_eq!(super::compute_hybrid_split(0x00ff, 0x00ff_ff00), None);
+    }
+
+    #[test]
+    fn hybrid_routing_places_recording_critical_workers_and_background_lanes() {
+        let split = super::compute_hybrid_split(0x00ff, 0x00ff_ffff).unwrap();
+
+        // Console recording mask (8..=12 = 0x1f00) and multi-core subsets -> lower E-core clusters.
+        assert_eq!(super::hybrid_group_target(0x1f00, split), Placed::Host(0x0000_ff00));
+        assert_eq!(super::hybrid_group_target(0x0300, split), Placed::Host(0x0000_ff00));
+
+        // Single-core primary console pins (0..=7) -> P-cores.
+        assert_eq!(super::hybrid_group_target(1 << 0, split), Placed::Host(0x0000_00ff));
+        assert_eq!(super::hybrid_group_target(1 << 7, split), Placed::Host(0x0000_00ff));
+
+        // Wide worker pool masks -> all cores (P-first, E-spill).
+        assert_eq!(super::hybrid_group_target(0x3fff, split), Placed::Host(0x00ff_ffff));
+        assert_eq!(super::hybrid_group_target(0x00ff, split), Placed::Host(0x00ff_ffff));
+
+        // Zero and host-width masks pass as-is.
+        assert_eq!(super::hybrid_group_target(0, split), Placed::AsItIs);
+        assert_eq!(super::hybrid_group_target(1 << CONSOLE_PROCESSORS, split), Placed::AsItIs);
+
+        // Priority routing: TIME_CRITICAL -> P-cores, <0 -> upper E-cores, 0..15 -> unchanged.
+        assert_eq!(super::hybrid_priority_target(15, split), Some(0x0000_00ff));
+        assert_eq!(super::hybrid_priority_target(-1, split), Some(0x00ff_0000));
+        assert_eq!(super::hybrid_priority_target(-2, split), Some(0x00ff_0000));
+        assert_eq!(super::hybrid_priority_target(-15, split), Some(0x00ff_0000));
+        assert_eq!(super::hybrid_priority_target(0, split), None);
+        assert_eq!(super::hybrid_priority_target(1, split), None);
+        assert_eq!(super::hybrid_priority_target(2, split), None);
+        assert_eq!(super::hybrid_priority_target(0x0001_0000, split), None);
+
+        // Hybrid group validation rejects non-zero groups and drops SetThreadAffinityMask.
+        assert_eq!(place_group_affinity_mask(Mode::Hybrid, 1, 1, 2), None);
+        assert_eq!(place_group_affinity_mask(Mode::Hybrid, 0, 0, 1), Some(Placed::AsItIs));
+        assert_eq!(place_affinity_mask(Mode::Hybrid, 1 << 2, |_| unreachable!()), Placed::Dropped);
     }
 
     #[test]

@@ -419,6 +419,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SKIP_BINK",
     "LARP_SOUND_THREADS",
     "LARP_FRAME_SPIN_US",
+    "LARP_CORES",
     "LARP_DENORMALS",
     "LARP_TITLE_PRIORITY_MAX",
     // Loader `clzero` zeroing-loop thunk patcher and its stats reporter (`larp-loader` `console_insn`).

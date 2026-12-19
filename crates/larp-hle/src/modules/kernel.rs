@@ -636,7 +636,11 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             );
         }
     }
-    host::set_thread_priority(thread, given)
+    let ok = host::set_thread_priority(thread, given);
+    if ok != 0 {
+        super::placement::on_title_priority(thread, given);
+    }
+    ok
 }
 
 /// When `LARP_TITLE_PRIORITY_MAX` opts into a priority cap (`-1..=2`), keeps
