@@ -421,6 +421,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FRAME_SPIN_US",
     "LARP_DENORMALS",
     "LARP_TITLE_PRIORITY_MAX",
+    // Loader `clzero` zeroing-loop thunk patcher and its stats reporter (`larp-loader` `console_insn`).
+    "LARP_PATCH_CLZERO",
+    "LARP_CLZERO_STATS",
     // Background upload heap/arena pre-creation and single-maker coalescing
     // (`ahead`): changes when upload memory is created, never pipeline descriptions.
     "LARP_UPLOAD_AHEAD",
