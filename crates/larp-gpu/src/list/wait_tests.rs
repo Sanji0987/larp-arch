@@ -13,7 +13,7 @@ use super::{
     ALLOCATOR_IIDS, LIST_FUNCTIONS, LIST_IIDS, List, NEWER_LIST_FUNCTIONS, Object, PAGEABLE_IIDS,
     S_OK, This, Written, close, create_allocator, defer_write, new_list,
 };
-use crate::host::wait_test_support::{QueueGate, adapter_name, queue_state};
+use crate::host::wait_test_support::{QueueGate, adapter_name, line_test_lock, queue_state};
 use crate::host::{Host, host, late};
 use crate::queue::{
     Plane, Releaser, TEST_LOCK as QUEUE_TESTS, release_held, release_held_at_present_with,
@@ -24,6 +24,21 @@ const DIRECT: u32 = D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32;
 const COMPUTE_KIND: u32 = D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32;
 const EQUAL: u32 = D3D12_COMPARISON_FUNC_EQUAL.0 as u32;
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct WaitTestGuard {
+    // Dropped in field order: release line_test_lock before QUEUE_TESTS.
+    _line: std::sync::MutexGuard<'static, ()>,
+    _queue: std::sync::MutexGuard<'static, ()>,
+}
+
+impl WaitTestGuard {
+    fn enter() -> Self {
+        // Lock order: QUEUE_TESTS before line_test_lock (see host::wait_test_support).
+        let queue = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let line = line_test_lock();
+        Self { _line: line, _queue: queue }
+    }
+}
 
 struct GuestObject(This);
 
@@ -303,7 +318,62 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 #[test]
 #[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
 fn wait32_mask_on_guest_queues() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WaitTestGuard::enter();
+    // Routing is cached process-wide. The gate must hold the real compute
+    // queue while graphics submits, even when the parent shares one queue.
+    if for_kind(COMPUTE_KIND) != COMPUTE {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut reader) = pipe {
+                    let _ = reader.read_to_end(&mut buf);
+                }
+                buf
+            })
+        }
+
+        let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            .env("LARP_ONE_QUEUE", "0")
+            .args(["--exact", "list::wait_tests::wait32_mask_on_guest_queues", "--ignored", "--nocapture"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the two-queue wait test");
+        let out_reader = drain(child.stdout.take());
+        let err_reader = drain(child.stderr.take());
+        let timeout = Duration::from_secs(30);
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll the two-queue wait test") {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let stdout_bytes = out_reader.join().unwrap_or_default();
+        let stderr_bytes = err_reader.join().unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        match status {
+            Some(status) => {
+                println!("{stdout}");
+                assert!(
+                    status.success() && stdout.contains("test result: ok. 1 passed;"),
+                    "{stdout}\n{stderr}"
+                );
+            }
+            None => panic!("two-queue wait test subprocess timed out after 30s:\n{stdout}\n{stderr}"),
+        }
+        return;
+    }
     let Some(host) = host() else {
         println!("skipping: no D3D12 device with enhanced barriers");
         return;
@@ -313,7 +383,7 @@ fn wait32_mask_on_guest_queues() {
     assert_eq!(
         for_kind(COMPUTE_KIND),
         COMPUTE,
-        "test requires separate host queues"
+        "test requires separate host queues (set LARP_ONE_QUEUE=0)"
     );
     let consumer = queue(DIRECT);
 
@@ -366,7 +436,7 @@ fn wait32_mask_on_guest_queues() {
 
 #[test]
 fn present_x_keeps_other_fence_waits() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WaitTestGuard::enter();
     let observed = [(COMPUTE_KIND, "different kinds"), (DIRECT, "same kind")].map(|(consumer_kind, case)| {
         let producer = fence();
         let done = fence();
@@ -406,7 +476,7 @@ fn present_x_keeps_other_fence_waits() {
 
 #[test]
 fn present_x_overrides_only_its_own_wait() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WaitTestGuard::enter();
     let producer = fence();
     let presenting_done = fence();
     let consumer_done = fence();
@@ -444,7 +514,7 @@ fn present_x_overrides_only_its_own_wait() {
 
 #[test]
 fn present_x_late_pass_runs_ready_producer_first() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WaitTestGuard::enter();
     let gate = fence();
     let ready = fence();
     let consumer = queue(DIRECT);
@@ -473,7 +543,7 @@ fn present_x_late_pass_runs_ready_producer_first() {
 #[test]
 #[ignore = "requires a D3D12 adapter with enhanced barriers"]
 fn present_x_keeps_other_address_wait() {
-    let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WaitTestGuard::enter();
     let Some(host) = host() else {
         println!("skipping: no D3D12 device with enhanced barriers");
         return;

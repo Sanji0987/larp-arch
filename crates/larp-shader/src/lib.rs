@@ -88,12 +88,15 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/d2.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
+        include_str!("emit/fp16_probe.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/fp16.rs"),
         include_str!("emit/lower/dot.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
@@ -135,13 +138,14 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
 /// DXIL validator wrapper, the synthetic geometry shaders `rect_list_gs` and
-/// `barycentric_gs`, the translations of `emit/partial_wave_tests.rs`, and
+/// `barycentric_gs`, the tests in `emit/lower_tests.rs`, the translations of
 /// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/bary_gs.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
+        include_str!("emit/lower_tests.rs"),
         include_str!("emit/partial_wave_tests.rs"),
         RECT_SOURCE,
         include_str!("emit/tail_tests.rs"),
@@ -166,14 +170,21 @@ pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
     "LARP_COHERENT_VIEWS",
     "LARP_DEFER_DISCARDS",
+    "LARP_FAST_MED3",
     "LARP_GROUP_SYNC",
     "LARP_HEAP_FIRST_LANE",
+    "LARP_HOST_F32TOF16",
+    "LARP_HOST_NATIVE16",
     "LARP_HOST_WAVE",
     "LARP_JOIN_EDGES",
     "LARP_LOOP_EXIT",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_PS_KEEP_WATERFALL",
+    "LARP_SHADER_D2",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_USER_DATA_DENSE",
+    "LARP_USER_TABLE_WORDS",
+    "LARP_WIDE_JOINS_ANY_GROUP",
 ];

@@ -2276,11 +2276,13 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
 /// `frame_render_phases_create` as it was.
 static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_render_phases_create()`: the function, which ends
-/// with the title's own wait for all its pipeline jobs, then the layer's
-/// wait for the host pipelines of what it created
+/// In place of `frame_render_phases_create()`: opens world-load pipeline
+/// retention (`make::render_phases_begin`), runs the function (which ends
+/// with the title's own wait for all its pipeline jobs), then holds for
+/// the host pipelines of what it created
 /// (`larp_gpu::pipeline`, `make::wait_until_all_made`).
 extern "system" fn phases_created() -> u64 {
+    larp_hle::modules::d3d12x::render_phases_begin();
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
@@ -3648,9 +3650,10 @@ mod lod_scale_tests {
 }
 
 /// Installs the title's native view-state update hooks in the image at `base`,
-/// if it is a build we have them for: the `first_person` option (the settings
-/// file, the menu's row, F7) and the title's native 1P/3P prompt then drive
-/// the title's own first-person view transitions. Call before the title runs.
+/// if it is a build we have them for: the `first_person` setting selects the
+/// initial view, the separate on-foot and vehicle settings gate availability,
+/// and F7 plus the title's native 1P/3P prompt switch the active view. Call
+/// before the title runs.
 pub fn first_person(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
         tracing::warn!("hook: none for this build (first-person view): the first-person option does nothing");

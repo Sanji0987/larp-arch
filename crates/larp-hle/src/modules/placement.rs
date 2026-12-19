@@ -221,12 +221,16 @@ struct Placement {
     preload_small: u64,
 }
 
+fn fast_mask(cores: &[(u8, u64)]) -> Option<u64> {
+    let fastest = cores.iter().map(|core| core.0).max()?;
+    Some(cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1))
+}
+
 fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], mode: Mode) -> Option<Placement> {
     if !matches!(mode, Mode::Fast | Mode::Ccd) {
         return None;
     }
-    let fastest = cores.iter().map(|core| core.0).max()?;
-    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
+    let fast = fast_mask(cores)?;
     let under = largest_cache_mask(caches, fast, mode == Mode::Ccd);
     let title = if under != 0 { under } else { fast };
     let (preload_large, preload_small) = preload_cores(cores, caches).unwrap_or_default();
@@ -276,12 +280,21 @@ fn single_group_cache(entry: &[u8]) -> bool {
 
 /// Read the topology once for both the title and background compiles.
 /// Incomplete cache records still allow the title's class-based fallback.
-fn better(system: u64) -> Option<Placement> {
+fn better(system: u64, allowed: u64) -> Option<(Placement, Option<usize>)> {
     let cores = classed_cores().ok()?;
-    let entries = described(CACHE).unwrap_or_default();
-    let mut complete = true;
+    from_description(&cores, described(CACHE), system, allowed, mode())
+}
+
+fn from_description(
+    cores: &[(u8, u64)],
+    entries: Option<Vec<Vec<u8>>>,
+    system: u64,
+    allowed: u64,
+    mode: Mode,
+) -> Option<(Placement, Option<usize>)> {
+    let mut complete = entries.is_some();
     let mut caches = Vec::new();
-    for entry in entries {
+    for entry in entries.unwrap_or_default() {
         // Level, size, type and group count precede the first GROUP_AFFINITY.
         if entry.len() < 56 || entry[8] > 3 {
             complete = false;
@@ -296,12 +309,44 @@ fn better(system: u64) -> Option<Placement> {
             caches.push((word(&entry, 12, 4), word(&entry, 40, 8)));
         }
     }
-    let mut placement = select(&cores, &caches, mode())?;
+    // Free and title modes still size recording work, without binding threads.
+    let selection = if mode == Mode::Ccd { Mode::Ccd } else { Mode::Fast };
+    let mut placement = select(cores, &caches, selection)?;
+    // Low-power cores may sit outside L3. Without L3, use one domain.
+    let l3_union = caches.iter().fold(0, |all, cache| all | cache.1);
+    complete &= caches.is_empty() || fast_mask(cores)? & !l3_union == 0;
+    let count = if complete {
+        // With the first CCD excluded, chosen() leaves the process unbound.
+        // Include equal L3 domains, still excluding slower core classes.
+        let wanted = if selection == Mode::Ccd && placement.title & allowed == 0 {
+            select(cores, &caches, Mode::Fast)?.title
+        } else {
+            placement.title
+        };
+        physical_count(cores, wanted & allowed, system)
+    } else {
+        None
+    };
     if !complete || cores.iter().fold(0, |all, core| all | core.1) != system {
         placement.preload_large = 0;
         placement.preload_small = 0;
     }
-    Some(placement)
+    Some((placement, count))
+}
+
+// Count each SMT pair once, even when only its second sibling is allowed.
+// Incomplete topology keeps the build's previous default.
+fn physical_count(cores: &[(u8, u64)], wanted: u64, system: u64) -> Option<usize> {
+    let mut seen = 0;
+    let mut count = 0;
+    for &(_, mask) in cores {
+        if mask == 0 || seen & mask != 0 {
+            return None;
+        }
+        seen |= mask;
+        count += usize::from(mask & wanted != 0);
+    }
+    (seen == system && system != 0).then_some(count)
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -357,7 +402,26 @@ fn bound_to() -> Option<usize> {
     *BOUND.get_or_init(|| if matches!(mode(), Mode::Fast | Mode::Ccd) { chosen() } else { None })
 }
 
-fn chosen() -> Option<usize> {
+struct Topology {
+    allowed: usize,
+    system: usize,
+    placement: Placement,
+    fast: Option<usize>,
+}
+
+/// Physical cores in the preferred domain available to this process at startup.
+/// Returns None for incomplete processor-group or cache data, including
+/// reported L3 domains that leave any fastest-class processor uncovered.
+pub fn fast_core_count() -> Option<usize> {
+    topology()?.fast
+}
+
+fn topology() -> Option<&'static Topology> {
+    static HOST: OnceLock<Option<Topology>> = OnceLock::new();
+    HOST.get_or_init(discover).as_ref()
+}
+
+fn discover() -> Option<Topology> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -365,10 +429,18 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some(placement) = better(system as u64) else {
+    let Some((placement, fast)) = better(system as u64, allowed as u64) else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
+    Some(Topology { allowed, system, placement, fast })
+}
+
+fn chosen() -> Option<usize> {
+    let host = topology()?;
+    let allowed = host.allowed;
+    let system = host.system;
+    let placement = &host.placement;
     // (Inside what the process was started with.)
     let wanted = placement.title & allowed as u64;
     if wanted == 0 || wanted == allowed as u64 {
@@ -426,9 +498,103 @@ fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
+/// MXCSR flush-to-zero (results) and denormals-are-zero (inputs) bits.
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// `LARP_DENORMALS` (`keep` or `flush`), as [`larp_core::switch::word`] reads
+/// it: defaults to `keep` (`false`); only `"flush"` opts into MXCSR
+/// `FTZ | DAZ`. Unknown non-empty values warn and keep the default.
+fn parse_denormals(value: Option<&std::ffi::OsStr>) -> bool {
+    matches!(
+        larp_core::switch::word_in("LARP_DENORMALS", value, &["flush", "keep"]),
+        Some("flush")
+    )
+}
+
+/// Whether LARP-owned title and XMA decoder threads opt into FTZ_DAZ: off (keep) by default;
+/// `LARP_DENORMALS=flush` enables it.
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let flush = parse_denormals(std::env::var_os("LARP_DENORMALS").as_deref());
+        if flush {
+            tracing::info!(
+                flush,
+                "LARP title/audio threads: flushing x86_64 denormal floats to zero (MXCSR FTZ|DAZ; LARP_DENORMALS=flush)"
+            );
+        } else {
+            tracing::info!(
+                flush,
+                "LARP title/audio threads: keeping default IEEE denormal float mode (LARP_DENORMALS=flush opts in)"
+            );
+        }
+        flush
+    })
+}
+
+/// Sets `x86_64` `MXCSR` flush-to-zero and denormals-are-zero (`FTZ | DAZ`) on
+/// the calling thread when opted in via `LARP_DENORMALS=flush`; a no-op under
+/// the default `keep` mode.
+pub(crate) fn apply_thread_denormal_mode() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and updates this thread's SSE control word; only FTZ/DAZ bits are set.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
+/// Sets flush-to-zero and denormals-are-zero on a suspended thread's
+/// floating-point context (`SetThreadContext`) before resuming, preserving the
+/// caller's Win32 start routine.
+#[cfg(target_arch = "x86_64")]
+fn set_thread_float_mode(thread: *mut c_void) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        CONTEXT, CONTEXT_FLOATING_POINT_AMD64, GetThreadContext, SetThreadContext,
+    };
+
+    #[repr(C, align(16))]
+    struct AlignedContext(CONTEXT);
+
+    // SAFETY: `CONTEXT` is plain data; 16-byte alignment is required by `GetThreadContext`.
+    let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
+    ctx.0.ContextFlags = CONTEXT_FLOATING_POINT_AMD64;
+    // SAFETY: `thread` is a live suspended thread handle and `ctx` is 16-byte aligned.
+    if unsafe { GetThreadContext(thread, &raw mut ctx.0) } == 0 {
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "thread float mode: GetThreadContext failed"
+        );
+        return;
+    }
+    ctx.0.MxCsr |= FTZ_DAZ;
+    // SAFETY: `FltSave` is the active union member when `CONTEXT_FLOATING_POINT_AMD64` is set.
+    unsafe { ctx.0.Anonymous.FltSave.MxCsr |= FTZ_DAZ };
+    // SAFETY: `ctx` was initialized by `GetThreadContext` and remains 16-byte aligned.
+    if unsafe { SetThreadContext(thread, &raw const ctx.0) } == 0 {
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "thread float mode: SetThreadContext failed"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn set_thread_float_mode(_thread: *mut c_void) {}
+
 /// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
+/// threads run (the module's text), and applies opt-in `LARP_DENORMALS=flush`
+/// MXCSR bits when enabled ([`apply_thread_denormal_mode`]). Called first by
+/// such a thread.
 pub fn title_thread() {
+    apply_thread_denormal_mode();
     bind(current_thread(), Side::Title);
 }
 
@@ -459,17 +625,21 @@ fn report() {
 
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
+const ERROR_OPERATION_ABORTED: u32 = 995;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 
 fn resume_created_thread(
     thread: *mut c_void,
     flags: u32,
     resume: impl FnOnce(*mut c_void) -> u32,
+    terminate: impl FnOnce(*mut c_void),
     close: impl FnOnce(*mut c_void),
 ) -> bool {
     if flags & CREATE_SUSPENDED != 0 {
         return true;
     }
     if resume(thread) == u32::MAX {
+        terminate(thread);
         close(thread);
         false
     } else {
@@ -489,23 +659,45 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
+    let need_bind = bound_to().is_some();
+    let need_float = !start.is_null() && flush_denormals();
+    if !need_bind && !need_float {
         return create(attributes, stack, start, parameter, flags, id);
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
     if thread.is_null() {
         return thread;
     }
-    bind(thread, Side::Title);
+    if need_bind {
+        bind(thread, Side::Title);
+    }
+    if need_float {
+        set_thread_float_mode(thread);
+    }
+    let mut resume_error = 0;
     if !resume_created_thread(
         thread,
         flags,
-        |thread| host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread),
+        |thread| {
+            let resumed = host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+            if resumed == u32::MAX {
+                resume_error = host!("kernel32.dll", "GetLastError": extern "system" fn() -> u32)();
+            }
+            resumed
+        },
+        |thread| {
+            let terminate = host!("kernel32.dll", "TerminateThread": extern "system" fn(*mut c_void, u32) -> i32);
+            if terminate(thread, ERROR_OPERATION_ABORTED) == 0 {
+                let error = host!("kernel32.dll", "GetLastError": extern "system" fn() -> u32)();
+                tracing::warn!(error, "thread placement: TerminateThread failed after ResumeThread failure");
+            }
+        },
         |thread| {
             host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
         },
     ) {
-        tracing::warn!("thread placement: ResumeThread failed; closing the suspended title thread");
+        tracing::warn!(error = resume_error, "thread placement: ResumeThread failed; aborting title thread creation");
+        host!("kernel32.dll", "SetLastError": extern "system" fn(u32))(resume_error);
         return std::ptr::null_mut();
     }
     thread
@@ -632,6 +824,34 @@ fn placed(mask: u64) -> Placed {
     }
 }
 
+#[inline]
+fn place_group_affinity_mask(
+    mode: Mode,
+    group: u16,
+    mask: u64,
+    active_groups: u16,
+) -> Option<Placed> {
+    if mask == 0 {
+        return Some(Placed::AsItIs);
+    }
+    if group >= active_groups || (mode == Mode::Title && group != 0) {
+        return None;
+    }
+    Some(match mode {
+        Mode::Title => placed(mask),
+        Mode::Fast | Mode::Ccd | Mode::Free => Placed::Dropped,
+    })
+}
+
+#[inline]
+fn host_group_affinity(mask: u64) -> GroupAffinity {
+    GroupAffinity {
+        mask: mask as usize,
+        group: 0,
+        reserved: [0; 3],
+    }
+}
+
 /// Says each mask of console processors the title places threads with once,
 /// with what became of it.
 fn said(mask: u64, host: Option<u64>, done: bool) {
@@ -665,25 +885,46 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
+    let mode = mode();
+    // Validate nonzero host groups before suppressing the call; group 0 always
+    // exists, and the title mode supports only that group.
+    let active_groups = if asked.mask == 0 || asked.group == 0 || mode == Mode::Title {
+        1
+    } else {
+        host!("kernel32.dll", "GetActiveProcessorGroupCount": extern "system" fn() -> u16)()
+    };
+    let Some(placed) =
+        place_group_affinity_mask(mode, asked.group, asked.mask as u64, active_groups)
+    else {
+        host!("kernel32.dll", "SetLastError": extern "system" fn(u32))(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
         Placed::Host(mask) => {
-            // (The group as the title has it: it reads the thread's own
-            // first, and the cores are all of group 0.)
-            let host = GroupAffinity { mask: mask as usize, ..asked };
+            // Host topology discovery currently supports only processor group 0.
+            let host = host_group_affinity(mask);
             let done = set(thread, &host, previous);
             said(asked.mask as u64, Some(mask), done != 0);
             done
         }
         Placed::Dropped => {
-            said(asked.mask as u64, None, true);
-            if previous.is_null() {
-                return 1;
-            }
-            // What the thread has, as the call would have told it.
+            // Validate the thread handle even when the caller does not request
+            // the previous affinity.
             let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
-            get(thread, previous)
+            let mut current = std::mem::MaybeUninit::<GroupAffinity>::uninit();
+            let out = if previous.is_null() {
+                current.as_mut_ptr()
+            } else {
+                previous
+            };
+            let ok = get(thread, out);
+            said(asked.mask as u64, None, ok != 0);
+            if previous.is_null() && ok != 0 {
+                1
+            } else {
+                ok
+            }
         }
     }
 }
@@ -705,7 +946,8 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::{
         CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, Placed, apply_affinity_mask, current_thread,
-        current_thread_mask, largest_cache_mask, parse_mode, place_affinity_mask, placed,
+        current_thread_mask, host_group_affinity, largest_cache_mask, parse_mode,
+        place_affinity_mask, place_group_affinity_mask, placed,
         resume_created_thread,
     };
     use std::ffi::c_void;
@@ -715,6 +957,76 @@ mod tests {
     /// two 32 MiB caches.
     const FIRST: u64 = 0xffff;
     const SECOND: u64 = 0xffff_0000;
+
+    fn cache(mask: u64) -> Vec<u8> {
+        let mut entry = vec![0; 56];
+        entry[8] = 3;
+        entry[12..16].copy_from_slice(&(32u32 << 20).to_le_bytes());
+        entry[40..48].copy_from_slice(&mask.to_le_bytes());
+        entry
+    }
+
+    #[test]
+    fn recording_count_requires_complete_cache_data_and_respects_available_fast_cores() {
+        let mut cores: Vec<_> = (0..16).map(|i| (1, 3u64 << (2 * i))).collect();
+        let system = FIRST | SECOND;
+        let count = |entries, allowed| {
+            super::from_description(&cores, entries, system, allowed, Mode::Ccd).unwrap().1
+        };
+        assert_eq!(count(None, FIRST), None);
+        assert_eq!(count(Some(vec![cache(FIRST), vec![0; 55]]), FIRST), None);
+        assert_eq!(count(Some(vec![cache(FIRST)]), FIRST), None);
+        let both = || Some(vec![cache(FIRST), cache(SECOND)]);
+        assert_eq!(count(both(), system), Some(8));
+        assert_eq!(count(both(), SECOND), Some(8));
+
+        cores.truncate(8);
+        cores.extend((16..32).map(|i| (0, 1u64 << i)));
+        for (allowed, expected) in [(SECOND, 0), (FIRST, 8)] {
+            let (_, fast) = super::from_description(
+                &cores, Some(vec![cache(system)]), system, allowed, Mode::Ccd,
+            ).unwrap();
+            assert_eq!(fast, Some(expected));
+        }
+    }
+
+    #[test]
+    fn recording_cores_follow_class_cache_and_process_affinity() {
+        let recording = |cores: &[(u8, u64)], system, entries| {
+            super::from_description(cores, Some(entries), system, system, Mode::Fast).unwrap().1
+        };
+        // Six SMT P-cores, eight E-cores and two low-power E-cores outside L3.
+        let mut hybrid: Vec<_> = (0..6).map(|i| (2, 3u64 << (2 * i))).collect();
+        hybrid.extend((12..20).map(|i| (1, 1u64 << i)));
+        hybrid.extend((20..22).map(|i| (0, 1u64 << i)));
+        assert_eq!(recording(&hybrid, 0x3f_ffff, vec![cache(0x0f_ffff)]), Some(6));
+        assert_eq!(recording(&hybrid, 0x3f_ffff, vec![cache(0x3f_ffff)]), Some(6));
+        // Four single-threaded P-cores and four low-power E-cores.
+        let mobile: Vec<_> = (0..8).map(|i| (u8::from(i < 4), 1u64 << i)).collect();
+        assert_eq!(recording(&mobile, 0xff, vec![cache(0x0f)]), Some(4));
+        assert_eq!(recording(&mobile, 0xff, vec![cache(0x07)]), None);
+        assert_eq!(recording(&mobile, 0xff, vec![]), Some(4));
+
+        let count = |p: usize, e: usize, caches: &[(u64, u64)], allowed: u64, mode| {
+            let mut cores: Vec<_> = (0..p).map(|i| (1, 3u64 << (2 * i))).collect();
+            cores.extend((0..e).map(|i| (0, 1u64 << (2 * p + i))));
+            let title = super::select(&cores, caches, mode).unwrap().title;
+            super::physical_count(&cores, title & allowed, (1 << (2 * p + e)) - 1)
+        };
+        for (p, e) in [(4, 0), (6, 0), (8, 0), (6, 8), (8, 16)] {
+            assert_eq!(count(p, e, &[], u64::MAX, Mode::Fast), Some(p));
+        }
+        let x3d = [(32, 0xffff), (96, 0xffff0000)];
+        let symmetric = [(32, 0xffff), (32, 0xffff0000)];
+        assert_eq!(count(16, 0, &x3d, u64::MAX, Mode::Fast), Some(8));
+        assert_eq!(count(16, 0, &symmetric, u64::MAX, Mode::Fast), Some(16));
+        assert_eq!(count(16, 0, &symmetric, u64::MAX, Mode::Ccd), Some(8));
+        assert_eq!(count(16, 0, &x3d, 0x0aaaffff, Mode::Fast), Some(6));
+        assert_eq!(count(8, 16, &[], 0xffff00aa, Mode::Fast), Some(4));
+        assert_eq!(count(8, 16, &[], 0xffff0000, Mode::Fast), Some(0));
+        assert_eq!(super::physical_count(&[(1, 3)], 3, 15), None);
+        assert_eq!(super::physical_count(&[(1, 3), (1, 2)], 3, 3), None);
+    }
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {
@@ -738,25 +1050,33 @@ mod tests {
     }
 
     #[test]
-    fn failed_resume_closes_the_new_thread() {
+    fn failed_resume_terminates_and_closes_the_new_thread() {
         let thread = std::ptr::NonNull::<c_void>::dangling().as_ptr();
-        let mut closed = std::ptr::null_mut();
+        let events = std::cell::RefCell::new(Vec::new());
         assert!(!resume_created_thread(
             thread,
             0,
             |_| u32::MAX,
-            |handle| closed = handle,
+            |handle| {
+                assert_eq!(handle, thread);
+                events.borrow_mut().push("terminate");
+            },
+            |handle| {
+                assert_eq!(handle, thread);
+                events.borrow_mut().push("close");
+            },
         ));
-        assert_eq!(closed, thread);
+        assert_eq!(*events.borrow(), ["terminate", "close"]);
     }
 
     #[test]
-    fn caller_suspended_threads_are_not_resumed_or_closed() {
+    fn caller_suspended_threads_are_not_resumed_terminated_or_closed() {
         let thread = std::ptr::NonNull::<c_void>::dangling().as_ptr();
         assert!(resume_created_thread(
             thread,
             CREATE_SUSPENDED,
             |_| panic!("a caller-suspended thread must stay suspended"),
+            |_| panic!("a caller-suspended thread must not be terminated"),
             |_| panic!("a caller-suspended thread must stay open"),
         ));
     }
@@ -975,6 +1295,42 @@ mod tests {
     }
 
     #[test]
+    fn set_thread_group_affinity_passes_zero_through_in_every_mode() {
+        for mode in [Mode::Fast, Mode::Ccd, Mode::Title, Mode::Free] {
+            assert_eq!(
+                place_group_affinity_mask(mode, 0, 0, 1),
+                Some(Placed::AsItIs),
+                "{mode:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn set_thread_group_affinity_rejects_unsupported_title_groups() {
+        assert_eq!(place_group_affinity_mask(Mode::Title, 1, 1, 2), None);
+        assert_eq!(
+            place_group_affinity_mask(Mode::Fast, 0, 1, 1),
+            Some(Placed::Dropped),
+        );
+        assert_eq!(
+            place_group_affinity_mask(Mode::Fast, 1, 1, 2),
+            Some(Placed::Dropped),
+        );
+        assert_eq!(place_group_affinity_mask(Mode::Fast, 1, 1, 1), None);
+        for mode in [Mode::Ccd, Mode::Free] {
+            assert_eq!(place_group_affinity_mask(mode, 2, 1, 2), None);
+        }
+    }
+
+    #[test]
+    fn translated_group_affinity_uses_host_group_zero_and_clears_reserved() {
+        let host = host_group_affinity(0x30);
+        assert_eq!(host.mask, 0x30);
+        assert_eq!(host.group, 0);
+        assert_eq!(host.reserved, [0; 3]);
+    }
+
+    #[test]
     fn set_thread_affinity_mask_translates_drops_or_passes_through_in_title_mode() {
         let slot = 0u8;
         let thread = (&raw const slot).cast_mut().cast::<c_void>();
@@ -1043,5 +1399,316 @@ mod tests {
     fn current_thread_mask_reports_live_non_zero_affinity_and_rejects_null() {
         assert_ne!(current_thread_mask(current_thread()), 0);
         assert_eq!(current_thread_mask(std::ptr::null_mut()), 0);
+    }
+
+    struct WarnLines(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for WarnLines {
+        fn register_callsite(
+            &self,
+            metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            if *metadata.level() <= tracing::Level::WARN {
+                tracing::subscriber::Interest::sometimes()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
+        }
+
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if !self.0.is_empty() {
+                        self.0.push(' ');
+                    }
+                    self.0.push_str(&format!("{}={value:?}", field.name()));
+                }
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(text.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn capture_warns<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let got = tracing::subscriber::with_default(WarnLines(lines.clone()), f);
+        let lines = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (got, lines)
+    }
+
+    #[test]
+    fn denormals_switch_defaults_to_keep_allows_flush_and_warns_on_unknown() {
+        for (raw, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some("  "), false),
+            (Some("keep"), false),
+            (Some(" KEEP "), false),
+            (Some("flush"), true),
+            (Some(" FLUSH "), true),
+        ] {
+            let (got, warns) = capture_warns(|| super::parse_denormals(raw.map(OsStr::new)));
+            assert_eq!(got, expected, "{raw:?}");
+            assert!(warns.is_empty(), "{raw:?} unexpectedly warned: {warns:?}");
+        }
+
+        for (bad, needle) in [("invalid", "invalid"), ("1", "1"), ("\"flush\"", "flush")] {
+            let (got, warns) = capture_warns(|| super::parse_denormals(Some(OsStr::new(bad))));
+            assert!(!got, "{bad:?} must keep default false");
+            assert_eq!(warns.len(), 1, "{bad:?} warns: {warns:?}");
+            assert!(warns[0].contains("LARP_DENORMALS"), "{bad:?}: {warns:?}");
+            assert!(warns[0].contains("none of flush, keep"), "{bad:?}: {warns:?}");
+            assert!(warns[0].contains(needle), "{bad:?}: {warns:?}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let value = OsStr::from_bytes(b"flus\xffh");
+            let (got, warns) = capture_warns(|| super::parse_denormals(Some(value)));
+            assert!(!got);
+            assert_eq!(warns.len(), 1, "{warns:?}");
+            assert!(warns[0].contains("LARP_DENORMALS"), "{warns:?}");
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let value = std::ffi::OsString::from_wide(&[0x66, 0x6c, 0xD800]);
+            let (got, warns) = capture_warns(|| super::parse_denormals(Some(&value)));
+            assert!(!got);
+            assert_eq!(warns.len(), 1, "{warns:?}");
+            assert!(warns[0].contains("LARP_DENORMALS"), "{warns:?}");
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod ftz_daz_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const EXPECTED_FTZ_DAZ: u32 = 0x8040;
+
+    fn mxcsr() -> u32 {
+        let mut csr = 0u32;
+        // SAFETY: reads this thread's SSE control word.
+        unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack)) };
+        csr
+    }
+
+    fn set_mxcsr(csr: u32) {
+        // SAFETY: writes this thread's SSE control word with a caller-supplied value.
+        unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack)) };
+    }
+
+    struct ThreadHandle(*mut c_void);
+
+    impl Drop for ThreadHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                let close = host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32);
+                // SAFETY: `self.0` is an owned Win32 handle returned by `CreateThread`.
+                let _ = close(self.0);
+            }
+        }
+    }
+
+    extern "system" fn report(out: *mut c_void) -> u32 {
+        // SAFETY: creator passed one `Arc<[AtomicU32; 2]>` via `Arc::into_raw`.
+        let slot = unsafe { Arc::from_raw(out.cast::<[AtomicU32; 2]>()) };
+        let tiny = std::hint::black_box(f32::from_bits(1));
+        slot[0].store(mxcsr(), Ordering::Release);
+        slot[1].store(
+            (tiny * std::hint::black_box(1.0f32)).to_bits(),
+            Ordering::Release,
+        );
+        7
+    }
+
+    fn assert_report_start(thread: &ThreadHandle) {
+        const THREAD_QUERY_SET_WIN32_START_ADDRESS: u32 = 9;
+        let query = host!(
+            "ntdll.dll",
+            "NtQueryInformationThread": extern "system" fn(*mut c_void, u32, *mut usize, u32, *mut u32) -> i32
+        );
+        let mut win32_start = 0usize;
+        let status = query(
+            thread.0,
+            THREAD_QUERY_SET_WIN32_START_ADDRESS,
+            &raw mut win32_start,
+            size_of::<usize>() as u32,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(status, 0);
+        assert_eq!(win32_start, report as *const () as usize);
+    }
+
+    fn run_created_thread_probe() -> (u32, u32) {
+        let wait = host!("kernel32.dll", "WaitForSingleObject": extern "system" fn(*mut c_void, u32) -> u32);
+        let resume = host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32);
+        let code = host!("kernel32.dll", "GetExitCodeThread": extern "system" fn(*mut c_void, *mut u32) -> i32);
+
+        let seen = Arc::new([AtomicU32::new(0), AtomicU32::new(u32::MAX)]);
+        let raw = Arc::into_raw(Arc::clone(&seen));
+        let raw_thread = CreateThread(
+            std::ptr::null(),
+            0,
+            report as *const c_void,
+            raw.cast_mut().cast(),
+            CREATE_SUSPENDED,
+            std::ptr::null_mut(),
+        );
+        if raw_thread.is_null() {
+            // SAFETY: thread was never created so the thread-owned `Arc` clone must be reclaimed here.
+            unsafe { drop(Arc::from_raw(raw)) };
+            panic!("CreateThread returned null");
+        }
+        let thread = ThreadHandle(raw_thread);
+
+        // Wine publishes the start address in the new thread's init_thread
+        // request. CreateThread can return before that, so query the still-open
+        // handle after the wait on Wine. Windows exposes it while suspended.
+        let wine = larp_core::wine::on_wine();
+        if !wine {
+            assert_report_start(&thread);
+        }
+        assert_eq!(resume(thread.0), 1, "expected one suspension");
+        assert_eq!(wait(thread.0, 10_000), 0);
+        if wine {
+            assert_report_start(&thread);
+        }
+        let mut exit = 0;
+        assert!(code(thread.0, &mut exit) != 0);
+        assert_eq!(exit, 7);
+        (seen[0].load(Ordering::Acquire), seen[1].load(Ordering::Acquire))
+    }
+
+    #[test]
+    #[ignore = "spawned in isolated child processes by title_threads_flush_and_keep_denormals_in_isolated_processes"]
+    fn title_threads_flush_denormals_probe() {
+        set_mxcsr(mxcsr() & !EXPECTED_FTZ_DAZ);
+        assert_eq!(mxcsr() & EXPECTED_FTZ_DAZ, 0);
+
+        let (seen_csr, seen_denormal) = run_created_thread_probe();
+        assert_eq!(seen_csr & EXPECTED_FTZ_DAZ, EXPECTED_FTZ_DAZ, "mxcsr {seen_csr:#x}");
+        assert_eq!(seen_denormal, 0, "denormal was not flushed on created thread");
+        let (rust_csr, rust_denormal) = run_rust_thread_probe();
+        assert_eq!(rust_csr & EXPECTED_FTZ_DAZ, EXPECTED_FTZ_DAZ, "Rust worker mxcsr {rust_csr:#x}");
+        assert_eq!(rust_denormal, 0, "denormal was not flushed on Rust-owned worker");
+
+        apply_thread_denormal_mode();
+        assert_eq!(mxcsr() & EXPECTED_FTZ_DAZ, EXPECTED_FTZ_DAZ);
+    }
+
+    #[test]
+    #[ignore = "spawned in isolated child processes by title_threads_flush_and_keep_denormals_in_isolated_processes"]
+    fn title_threads_keep_denormals_probe() {
+        set_mxcsr(mxcsr() & !EXPECTED_FTZ_DAZ);
+        assert_eq!(mxcsr() & EXPECTED_FTZ_DAZ, 0);
+
+        apply_thread_denormal_mode();
+        assert_eq!(mxcsr() & EXPECTED_FTZ_DAZ, 0, "keep mode altered calling thread MXCSR");
+
+        let (seen_csr, seen_denormal) = run_created_thread_probe();
+        assert_eq!(seen_csr & EXPECTED_FTZ_DAZ, 0, "keep mode altered created thread MXCSR {seen_csr:#x}");
+        assert_eq!(seen_denormal, 1, "keep mode unexpectedly flushed subnormal");
+        let (rust_csr, rust_denormal) = run_rust_thread_probe();
+        assert_eq!(rust_csr & EXPECTED_FTZ_DAZ, 0, "keep mode altered Rust worker MXCSR {rust_csr:#x}");
+        assert_eq!(rust_denormal, 1, "keep mode unexpectedly flushed Rust worker subnormal");
+    }
+
+    fn assert_probe_passed(mode: &str, out: &std::process::Output) {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{mode} probe failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    fn run_rust_thread_probe() -> (u32, u32) {
+        std::thread::spawn(|| {
+            set_mxcsr(mxcsr() & !EXPECTED_FTZ_DAZ);
+            apply_thread_denormal_mode();
+            let tiny = std::hint::black_box(f32::from_bits(1));
+            (
+                mxcsr(),
+                (tiny * std::hint::black_box(1.0f32)).to_bits(),
+            )
+        })
+        .join()
+        .expect("Rust-owned worker probe")
+    }
+
+    #[test]
+    fn title_threads_flush_and_keep_denormals_in_isolated_processes() {
+        let exe = std::env::current_exe().expect("current test executable");
+
+        let default_out = std::process::Command::new(&exe)
+            .env_remove("LARP_DENORMALS")
+            .args([
+                "--exact",
+                "modules::placement::ftz_daz_tests::title_threads_keep_denormals_probe",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn default keep denormals probe");
+        assert_probe_passed("default keep", &default_out);
+
+        let keep_out = std::process::Command::new(&exe)
+            .env("LARP_DENORMALS", "keep")
+            .args([
+                "--exact",
+                "modules::placement::ftz_daz_tests::title_threads_keep_denormals_probe",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn explicit keep denormals probe");
+        assert_probe_passed("explicit keep", &keep_out);
+
+        let flush_out = std::process::Command::new(&exe)
+            .env("LARP_DENORMALS", "flush")
+            .args([
+                "--exact",
+                "modules::placement::ftz_daz_tests::title_threads_flush_denormals_probe",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn flush denormals probe");
+        assert_probe_passed("flush", &flush_out);
     }
 }

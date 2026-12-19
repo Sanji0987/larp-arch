@@ -397,6 +397,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if dx == 0.0 && dy == 0.0 {
         return;
     }
+    let [dx, dy] = crate::modules::gameinput::relative_look_counts(dx as f32, dy as f32);
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();

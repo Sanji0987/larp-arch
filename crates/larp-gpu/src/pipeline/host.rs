@@ -452,7 +452,7 @@ pub(crate) struct Stage {
     pub(crate) quad: bool,
     /// Whether this stage uses the shader's cached unreplaced translation after
     /// its replacement was refused by host PSO creation.
-    fallback: bool,
+    pub(super) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -462,6 +462,9 @@ pub(crate) struct Stage {
 pub(crate) struct Plan {
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
+    /// It reads list words from its user data (`USER_TABLE_WORD`), which a
+    /// bind fills from the lists it builds.
+    pub(crate) words: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -586,8 +589,13 @@ impl Plan {
                 }
             })
             .collect();
+        let words = host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_TABLE_WORD));
         Plan {
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            // Lists also for a program that reads some of their words only
+            // from its user data (`USER_TABLE_WORD`): building them is what
+            // makes the views they name readable and what the words come from.
+            lists: host.root_srvs.contains(&SLOT_TABLES) || words,
+            words,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -610,6 +618,12 @@ impl Stage {
         }
         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
             .expect("host pipelines are made from translated shaders")
+    }
+
+    /// Its host code (DXIL), made again if `super::evict_dxil` let it go
+    /// ([`Shader::dxil`]). Hold the `Arc` while a description points at it.
+    pub(crate) fn dxil(&self) -> Result<Arc<[u8]>, String> {
+        self.shader.dxil(self.translated(), self.quad)
     }
 }
 
@@ -723,7 +737,7 @@ impl HostPipeline {
         // once per pipeline.
         static IS_AMD: OnceLock<bool> = OnceLock::new();
         let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
-        Self::make_on(
+        let made = Self::make_on(
             &host.device,
             is_amd,
             host.mesh_shaders(),
@@ -734,7 +748,12 @@ impl HostPipeline {
             shaders,
             g,
             quad,
-        )
+        );
+        if made.is_some() {
+            // The NVIDIA driver maps and reads its shader cache as pipelines are made.
+            crate::drivercache::pipeline_made();
+        }
+        made
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -976,23 +995,7 @@ impl HostPipeline {
                 }
                 for &slot in declared {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
-                    // A one-view table: the title's root UAVs, a view of
-                    // the buffer's host copy whose size bounds the shader's
-                    // writes, and our table lists (`SLOT_TABLES`), which the
-                    // view of the scratch chunk bounds. Everything else is a
-                    // root descriptor: the title's root SRVs and constant
-                    // views, at their bytes in the host copy
-                    // (`crate::draw`), and ours (the tables of strides and
-                    // of raw view shifts, the directory of title memory by
-                    // address and its fault notes, ray tracing's).
-                    let tabled = if uav {
-                        !(slot == larp_shader::emit::SLOT_FAULTS
-                            || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
-                            || crate::rt::is_positions_slot(slot))
-                    } else {
-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
-                    };
-                    if tabled {
+                    if tabled(kind, slot) {
                         ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                             RangeType: if uav {
                                 D3D12_DESCRIPTOR_RANGE_TYPE_UAV
@@ -1055,11 +1058,21 @@ impl HostPipeline {
         if is_amd {
             note_root_cost(&params);
         }
+        note_root_total(&params);
         let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|&(_, v, _)| v).collect();
         let deny = if is_compute || !deny_unused_stages(is_amd) {
             D3D12_ROOT_SIGNATURE_FLAG_NONE
         } else {
             denied_stages(&visible)
+        };
+        // Each stage's code, held until the pipeline is made:
+        // `super::evict_dxil` may let its translation's copy go meanwhile.
+        let codes = match bound.iter().map(Stage::dxil).collect::<Result<Vec<_>, _>>() {
+            Ok(codes) => codes,
+            Err(e) => {
+                tracing::info!(error = %e, ?shaders, "host pipeline: refused, a stage's code could not be made again");
+                return Err(BuildOutcome::Refused);
+            }
         };
         // Where the driver keeps the static samplers: a part of the blobs'
         // names beside the root signature.
@@ -1072,20 +1085,17 @@ impl HostPipeline {
             }
         };
         let code = |i: usize| {
-            bound.get(i).map_or(
+            codes.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |s| {
-                    let t = s.translated();
-                    D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                        BytecodeLength: t.host.dxil.len(),
-                    }
+                |c| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: c.as_ptr().cast(),
+                    BytecodeLength: c.len(),
                 },
             )
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(bound.get(i).map(Stage::translated));
+        let dxil = |i: usize| code_slice(codes.get(i));
         if is_compute {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1206,9 +1216,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = bound.get(1).map(Stage::translated);
-            let vs = &bound[0].translated().host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match larp_shader::emit::rect_list_gs(&codes[0], codes.get(1).map(|c| &c[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1219,11 +1227,10 @@ impl HostPipeline {
         let mut bary_gs = None;
         if rect_gs.is_none()
             && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
-            && let Some(ps) = bound.get(1).map(Stage::translated)
-            && larp_shader::emit::reads_emulated_barycentrics(&ps.host.dxil)
+            && let Some(ps) = codes.get(1)
+            && larp_shader::emit::reads_emulated_barycentrics(ps)
         {
-            let vs = &bound[0].translated().host.dxil;
-            match larp_shader::emit::barycentric_gs(vs, &ps.host.dxil) {
+            match larp_shader::emit::barycentric_gs(&codes[0], ps) {
                 Ok(gs) => bary_gs = Some(gs),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "barycentric geometry stage: not made")
@@ -1617,11 +1624,11 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
+/// The bytes of a stage's shader code, borrowed from what [`Stage::dxil`]
+/// gave (none for an absent stage): what [`HostPipeline::new`]'s `code`
+/// points the description at.
+fn code_slice(code: Option<&Arc<[u8]>>) -> &[u8] {
+    code.map_or(&[], |c| &c[..])
 }
 
 /// Root-descriptor flags for a non-tabled root parameter:
@@ -1680,7 +1687,8 @@ fn shares_root_layouts() -> bool {
 
 // Keep each stage's views separate, including the per-stage shift table.
 // The largest graphics pair costs 40 constants + 2 tables + 7 descriptors
-// (56 DWORDs). Compute costs 24 + 1 + 12 * 2 = 49 DWORDs.
+// (56 DWORDs). Compute costs 24 + 1 + 12 * 2 = 49 DWORDs. A test holds both,
+// with the translator's caps (`the_largest_root_signatures_stay_within_their_budget`).
 fn shared_layout(
     is_amd: bool,
     visibility: D3D12_SHADER_VISIBILITY,
@@ -1721,6 +1729,24 @@ fn shared_layout(
         && shader.root_srvs.iter().all(|s| layout.srvs.contains(s))
         && shader.root_uavs.iter().all(|s| layout.uavs.contains(s)))
     .then_some(layout)
+}
+
+/// Whether a stage's root view `slot` of `kind` is a one-view table (one root
+/// dword) rather than a root descriptor (two). A table: the title's root UAVs,
+/// a view of the buffer's host copy whose size bounds the shader's writes, and
+/// our table lists (`SLOT_TABLES`), which the view of the scratch chunk bounds.
+/// Everything else is a root descriptor: the title's root SRVs and constant
+/// views, at their bytes in the host copy (`crate::draw`), and ours (the tables
+/// of strides and of raw view shifts, the directory of title memory by address
+/// and its fault notes, ray tracing's).
+fn tabled(kind: D3D12_ROOT_PARAMETER_TYPE, slot: u8) -> bool {
+    if kind == D3D12_ROOT_PARAMETER_TYPE_UAV {
+        !(slot == larp_shader::emit::SLOT_FAULTS
+            || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+            || crate::rt::is_positions_slot(slot))
+    } else {
+        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+    }
 }
 
 fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
@@ -1812,6 +1838,23 @@ pub(crate) fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> (u32, u32) {
     }
     let most = all + vs.max(ms).max(ps);
     (total, most)
+}
+
+/// The largest root signature made, in dwords, said when it grows past 48;
+/// one past the 64 D3D12 allows (the pipeline then fails) is a warning. The
+/// translator keeps each stage's user data under a cap (`user_words_cap`)
+/// chosen so that this does not happen.
+fn note_root_total(params: &[D3D12_ROOT_PARAMETER1]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static MOST: AtomicU32 = AtomicU32::new(48);
+    let (total, _) = root_cost(params);
+    if total > MOST.fetch_max(total, Ordering::Relaxed) {
+        if total > 64 {
+            tracing::warn!(total, "root signature: past the 64 dwords D3D12 allows, the pipeline fails");
+        } else {
+            tracing::info!(total, "root signature: the largest so far, in dwords of 64");
+        }
+    }
 }
 
 fn note_root_cost(params: &[D3D12_ROOT_PARAMETER1]) {
@@ -2150,8 +2193,10 @@ mod replacement_fallback_tests {
     }
 
     fn translated(stage: HwStage, dxil: Vec<u8>, user_data_count: u32, replaced: bool) -> Translated {
+        let mut host = host_shader(stage, dxil, user_data_count);
         Translated {
-            host: host_shader(stage, dxil, user_data_count),
+            code: super::super::Code::take(&mut host),
+            host,
             used: Vec::new(),
             stores: false,
             stores_by_address: false,
@@ -2243,18 +2288,20 @@ mod replacement_fallback_tests {
             translated(HwStage::Vs, replaced_dxil.clone(), 0, true),
             Some(translated(HwStage::Vs, fallback_dxil.clone(), 0, false)),
         );
-        assert_eq!(
-            super::super::quad_mask_source(&vertex, false).unwrap().host.dxil,
-            replaced_dxil
-        );
-        assert_eq!(
-            super::super::quad_mask_source(&vertex, true).unwrap().host.dxil,
-            fallback_dxil
-        );
+        let code = |fallback| {
+            let source = super::super::quad_mask_source(&vertex, fallback).unwrap();
+            assert!(source.host.dxil.is_empty(), "the code is kept apart from what draws read");
+            vertex.dxil(source, false).unwrap().to_vec()
+        };
+        assert_eq!(code(false), replaced_dxil);
+        assert_eq!(code(true), fallback_dxil);
     }
 
     #[test]
     fn refused_replacement_falls_back_to_translated_stage_on_healthy_device() {
+        if larp_core::agility::tests_lack_shader_model_6_6() {
+            return;
+        }
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain device creation on the default adapter.
         if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
@@ -2319,7 +2366,7 @@ mod replacement_fallback_tests {
         let fallback_blob = super::super::blobs::take_last_name().expect("fallback blob name");
 
         assert!(!fallback_pso.stages[1].translated().replaced);
-        assert_eq!(fallback_pso.stages[1].translated().host.dxil, ps_original);
+        assert_eq!(&fallback_pso.stages[1].dxil().expect("fallback code")[..], &ps_original[..]);
         // Off an Intel adapter the pipeline's root signature is cut to its own views.
         assert_eq!(fallback_pso.stages[1].user_data, Some((0, 4)));
         assert!(!fallback_pso.stages[1].heap_structures);
