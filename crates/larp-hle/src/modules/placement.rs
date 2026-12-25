@@ -41,6 +41,13 @@
 //!   all of the process's processors unless a bound thread created it. A host
 //!   whose cores are all alike to the process binds nothing.
 //! - `primary`: like `fast`, with one allowed hardware thread per selected core.
+//! - `hybrid`: for CPUs with performance and efficiency cores. The layer's own
+//!   frame and audio threads stay where `fast` puts them; the title's are
+//!   spread by what it asks for: a thread for one console processor of 0 to 7
+//!   and time-critical ones on the performance cores, the recording threads
+//!   (8 to 12) on the lower half of the efficiency cores, below-normal ones on
+//!   the upper half, and every other on all cores. Without two kinds of core
+//!   it is `fast`.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -255,6 +262,7 @@ fn better(cores: &[(u8, u64)]) -> Option<(u64, u64)> {
 enum Mode {
     Fast,
     Primary,
+    Hybrid,
     Title,
     Free,
 }
@@ -265,11 +273,12 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
             Ok("primary") => Mode::Primary,
+            Ok("hybrid") => Mode::Hybrid,
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
-                tracing::warn!("thread placement: unknown LARP_CORES={other}, using fast (fast, primary, title or free)");
+                tracing::warn!("thread placement: unknown LARP_CORES={other}, using fast (fast, primary, hybrid, title or free)");
                 Mode::Fast
             }
         };
@@ -360,6 +369,72 @@ struct Placement {
     bound: Option<usize>,
     primary: Option<usize>,
     physical: usize,
+    /// Set in [`Mode::Hybrid`] on a CPU with two kinds of core.
+    split: Option<HybridSplit>,
+}
+
+/// Where [`Mode::Hybrid`] runs the title's threads. Ported from the
+/// `LARP_CORES=hybrid` split from main (3325ed22).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HybridSplit {
+    /// The fastest class: single-processor pins and time-critical threads.
+    fast: u64,
+    /// Every processor of the process: the parallel workers.
+    all: u64,
+    /// The recording threads (console processors 8 to 12).
+    recording: u64,
+    /// Threads the title gives a priority below normal.
+    background: u64,
+}
+
+/// The console's recording threads' mask, processors 8 to 12.
+const CONSOLE_RECORDING_MASK: u64 = 0x1f00;
+
+/// `None` where the process has only one kind of core. From 12 efficiency
+/// cores on, recording and background get a half each; fewer are shared.
+fn hybrid_split(fast: u64, allowed: u64) -> Option<HybridSplit> {
+    let fast = fast & allowed;
+    let slow = allowed & !fast;
+    if fast == 0 || slow == 0 {
+        return None;
+    }
+    let count = slow.count_ones();
+    let (recording, background) = if count < 12 {
+        (slow, slow)
+    } else {
+        let lower: u64 = (0..64).map(|n| 1u64 << n).filter(|bit| slow & bit != 0).take(count as usize / 2).sum();
+        (lower, slow & !lower)
+    };
+    Some(HybridSplit { fast, all: allowed, recording, background })
+}
+
+fn split() -> Option<HybridSplit> {
+    placement().split
+}
+
+/// What becomes of a mask of console processors in [`Mode::Hybrid`].
+fn hybrid_placed(mask: u64, split: HybridSplit) -> Placed {
+    if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
+        Placed::AsItIs
+    } else if mask.count_ones() >= 2 && mask & !CONSOLE_RECORDING_MASK == 0 {
+        Placed::Host(split.recording)
+    } else if mask.count_ones() == 1 && mask & 0xff != 0 {
+        Placed::Host(split.fast)
+    } else {
+        Placed::Host(split.all)
+    }
+}
+
+/// Where a priority the title sets moves a thread in [`Mode::Hybrid`].
+/// Normal to highest leave it where its mask put it.
+fn hybrid_priority_mask(priority: i32, split: HybridSplit) -> Option<u64> {
+    if priority == THREAD_PRIORITY_TIME_CRITICAL {
+        Some(split.fast)
+    } else if priority < 0 {
+        Some(split.background)
+    } else {
+        None
+    }
 }
 
 fn placement() -> Placement {
@@ -395,7 +470,8 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
     });
     let restrict = |mask: u64| (mask != 0 && mask != allowed).then_some(mask as usize);
     let bound = match mode {
-        Mode::Fast => restrict(frame),
+        // (Also sizes the layer's pools, which hybrid leaves as they are.)
+        Mode::Fast | Mode::Hybrid => restrict(frame),
         Mode::Primary => restrict(primary).or_else(|| restrict(frame)),
         Mode::Title | Mode::Free => None,
     };
@@ -403,6 +479,7 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
         bound,
         primary: restrict(primary),
         physical: primary.count_ones() as usize,
+        split: if mode == Mode::Hybrid { hybrid_split(fast, allowed) } else { None },
     }
 }
 
@@ -443,6 +520,17 @@ fn chosen() -> Placement {
         background = ?background_ecores_mask().map(|m| listed(m as u64)),
         "thread placement: selected title and background processors"
     );
+    if let Some(split) = selected.split {
+        tracing::info!(
+            critical = listed(split.fast),
+            workers = listed(split.all),
+            recording = listed(split.recording),
+            low_priority = listed(split.background),
+            "thread placement: LARP_CORES=hybrid spreads the title's threads"
+        );
+    } else if mode() == Mode::Hybrid {
+        tracing::info!("thread placement: LARP_CORES=hybrid needs two kinds of core; placing as fast does");
+    }
     selected
 }
 
@@ -457,9 +545,17 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Binds `thread` to [`bound_to`]'s processors, if any. In [`Mode::Hybrid`] a
+/// title thread starts on all of them, until the title places it.
 fn bind(thread: *mut c_void, side: Side) {
+    if matches!(side, Side::Title) && split().is_some() {
+        return;
+    }
     let Some(mask) = bound_to() else { return };
+    bind_mask(thread, mask, side);
+}
+
+fn bind_mask(thread: *mut c_void, mask: usize, side: Side) {
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -750,7 +846,7 @@ pub extern "system" fn CreateThread(
     } else {
         (start, parameter, None)
     };
-    let bind_before_start = bound_to().is_some();
+    let bind_before_start = bound_to().is_some() && split().is_none();
     let track = priority_boost() == PriorityBoost::Title;
     let host_flags = if bind_before_start || track { flags | CREATE_SUSPENDED } else { flags };
     let thread = create(attributes, stack, start, parameter, host_flags, id);
@@ -858,6 +954,16 @@ fn said(mask: u64, host: Option<u64>, done: bool) {
         return;
     }
     said.push(mask);
+    if mode() == Mode::Hybrid {
+        // Once for each mask, so that a release log shows where threads went.
+        tracing::info!(
+            console = listed(mask),
+            host = host.map(listed),
+            accepted = done,
+            "thread placement: hybrid placed a console mask"
+        );
+        return;
+    }
     match host {
         Some(host) => tracing::debug!(
             console = listed(mask),
@@ -882,7 +988,12 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
+    let placed = match (mode(), split()) {
+        (Mode::Title, _) => placed(asked.mask as u64),
+        (Mode::Hybrid, Some(_)) if asked.group != 0 => Placed::AsItIs,
+        (Mode::Hybrid, Some(split)) => hybrid_placed(asked.mask as u64, split),
+        _ => Placed::Dropped,
+    };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
         Placed::Host(mask) => {
@@ -1030,6 +1141,9 @@ fn set_thread_priority(
     let result = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped);
     if result == 0 {
         return result;
+    }
+    if let Some(mask) = split().and_then(|split| hybrid_priority_mask(clamped, split)) {
+        bind_mask(thread, mask as usize, Side::Title);
     }
     if priority == THREAD_PRIORITY_TIME_CRITICAL {
         let eco_qos_disabled = disable_thread_power_throttling(thread);
@@ -1212,6 +1326,51 @@ pub(crate) mod tests {
         let fast = fastest_mask(&cores).unwrap();
         let selected = select_cores(&cores, allowed, fast, fast, Mode::Fast);
         (selected.bound.unwrap_or(allowed as usize).count_ones() as usize, selected.physical)
+    }
+
+    #[test]
+    fn hybrid_splits_two_kinds_of_core_only() {
+        // Core Ultra 9 285K: performance cores 0-7, efficiency cores 8-23.
+        let split = super::hybrid_split(0xff, 0xff_ffff).expect("two kinds");
+        assert_eq!((split.fast, split.all), (0xff, 0xff_ffff));
+        assert_eq!((split.recording, split.background), (0xff00, 0xff_0000));
+        // Eight efficiency cores are shared.
+        let small = super::hybrid_split(0xff, 0xffff).expect("two kinds");
+        assert_eq!((small.recording, small.background), (0xff00, 0xff00));
+        // One kind, or a process kept to one kind.
+        assert_eq!(super::hybrid_split(0xffff, 0xffff), None);
+        assert_eq!(super::hybrid_split(0xff, 0xff), None);
+        assert_eq!(super::hybrid_split(0xff, 0xff00), None);
+    }
+
+    #[test]
+    fn hybrid_places_by_mask_and_priority() {
+        let split = super::hybrid_split(0xff, 0xff_ffff).unwrap();
+        let host = |mask| match super::hybrid_placed(mask, split) {
+            super::Placed::Host(host) => Some(host),
+            _ => None,
+        };
+        assert_eq!(host(0x1f00), Some(0xff00));
+        assert_eq!(host(0x0300), Some(0xff00));
+        assert_eq!(host(1), Some(0xff));
+        assert_eq!(host(1 << 7), Some(0xff));
+        assert_eq!(host(1 << 9), Some(0xff_ffff));
+        assert_eq!(host(0xff), Some(0xff_ffff));
+        assert_eq!(host(0x3fff), Some(0xff_ffff));
+        assert_eq!(host(0), None);
+        assert_eq!(host(1 << CONSOLE_PROCESSORS), None);
+        for (priority, mask) in [(15, Some(0xff)), (-1, Some(0xff_0000)), (-15, Some(0xff_0000)), (0, None), (2, None)] {
+            assert_eq!(super::hybrid_priority_mask(priority, split), mask, "{priority}");
+        }
+    }
+
+    #[test]
+    fn hybrid_keeps_the_layers_pools_as_fast_has_them() {
+        let cores: Vec<(u8, u64)> = (0..24).map(|n| (u8::from(n < 8), 1u64 << n)).collect();
+        let pick = |mode| select_cores(&cores, 0xff_ffff, 0xff, 0xff, mode);
+        let (fast, hybrid) = (pick(Mode::Fast), pick(Mode::Hybrid));
+        assert_eq!((fast.bound, fast.primary, fast.physical), (hybrid.bound, hybrid.primary, hybrid.physical));
+        assert!(fast.split.is_none() && hybrid.split.is_some());
     }
 
     #[test]
